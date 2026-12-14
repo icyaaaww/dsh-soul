@@ -60,13 +60,39 @@ export function encodingsByNode(store, scope) {
   return byNode
 }
 
+/** Composite `(session, seq)` key so nodes from different sessions never collide. */
+export const seqKey = (session, seq) => `${session ?? ''}:${Number(seq)}`
+
+function lookupMemory(profile, seq, session = null) {
+  const bySeq = profile?.bySeq
+  if (!bySeq) return null
+  if (typeof seq === 'string' && seq.includes(':')) return bySeq.get(seq) ?? null
+  const num = Number(seq)
+  if (!Number.isFinite(num)) return null
+  const activeSession = session ?? profile.session ?? null
+  if (activeSession !== null && activeSession !== '') {
+    return bySeq.get(seqKey(activeSession, num)) ?? null
+  }
+  const direct = bySeq.get(seqKey(null, num)) ?? bySeq.get(num)
+  if (direct) return direct
+  // Unambiguous single-session fallback when caller omitted `session`.
+  let match = null
+  for (const entry of bySeq.values()) {
+    if (entry && Number(entry.seq) === num) {
+      if (match) return null // Ambiguous across sessions; refuse to guess.
+      match = entry
+    }
+  }
+  return match
+}
+
 /**
- * One pass over the graph, producing what the compressor needs, keyed by `seq`.
+ * One pass over the graph, producing what the compressor needs, keyed by `${session}:${seq}`.
  *
  * `importance` is load-bearing-ness: pinned constraints and decisions outrank progress. It is
  * a property of the node, never of its age — the whole point of separating it from `A`.
  */
-export function memoryProfile(store, scope, now = Date.now()) {
+export function memoryProfile(store, scope, now = Date.now(), { session = null } = {}) {
   const nodes = store.activeNodes(scope, 500)
   const encodings = encodingsByNode(store, scope)
   const bySeq = new Map()
@@ -79,15 +105,26 @@ export function memoryProfile(store, scope, now = Date.now()) {
     // claim is stable enough to stand alone. Three retrievals is the arbitrary line at which a
     // paraphrase stops being a guess; it is a parameter, not a law.
     const claimability = Math.min(1, (Number(node.hits) || 0) / 3)
+    const qValue = Number.isFinite(Number(node.q_value)) ? Number(node.q_value) : 0.5
     const loadBearingNode = Boolean(node.pin) || node.kind === 'constraint' || node.kind === 'decision'
     if (loadBearingNode) { loadBearing++; consolidated += claimability }
-    bySeq.set(Number(node.seq), {
-      id: node.id, A, claimability, hits: Number(node.hits) || 0,
-      pin: Boolean(node.pin), kind: node.kind, loadBearing: loadBearingNode, tier: Number(node.tier) || 0,
+    const key = seqKey(node.session, node.seq)
+    bySeq.set(key, {
+      id: node.id,
+      session: node.session ?? null,
+      seq: Number(node.seq),
+      A,
+      claimability,
+      hits: Number(node.hits) || 0,
+      pin: Boolean(node.pin),
+      qValue,
+      kind: node.kind,
+      loadBearing: loadBearingNode,
     })
   }
   return {
     bySeq,
+    session: session ?? null,
     claimability: loadBearing ? consolidated / loadBearing : 0,
     nodes: bySeq.size,
   }
@@ -114,15 +151,17 @@ export function nodeBudgetRatio(profile, { floor = 0.2, ceil = 0.6 } = {}) {
  * assumes recoverability instead of measuring it. `A` measures it.
  *
  *   high A -> cheap to drop, the memory is strong; multiplier near 1
- *   low A  -> dropping it is a one-way door; multiplier up to 2x for load-bearing blocks
+ *   low A  -> dropping it is a one-way door; multiplier up to 2x+ for high-utility load-bearing blocks
  *
  * Pinned blocks are `mandatory` upstream and never compete, so they are excluded here.
  */
-export function lossRisk(profile, seq, { weight = 1, mildWeight = 0.4 } = {}) {
-  const memory = profile?.bySeq?.get(Number(seq))
+export function lossRisk(profile, seq, { weight = 1, mildWeight = 0.4, session = null } = {}) {
+  const memory = lookupMemory(profile, seq, session)
   if (!memory || memory.pin) return 1
   const w = memory.loadBearing ? weight : mildWeight
-  return 1 + w * (1 - memory.A)
+  const qValue = Number.isFinite(Number(memory.qValue)) ? Number(memory.qValue) : 0.5
+  const qFactor = 0.5 + qValue
+  return 1 + w * (1 - memory.A) * qFactor
 }
 
 /**
@@ -132,14 +171,21 @@ export function lossRisk(profile, seq, { weight = 1, mildWeight = 0.4 } = {}) {
  * stands behind it and it did not make the cut — the claim line was never written, the raw text
  * is not in the card, and the only way back is a lexical search for words nobody wrote down.
  */
-export function shadowRisk(profile, shadowedSeqs, { aFloor = 0.35 } = {}) {
+export function shadowRisk(profile, shadowedSeqs, { aFloor = 0.35, session = null } = {}) {
   const atRisk = []
   for (const seq of shadowedSeqs) {
-    const memory = profile?.bySeq?.get(Number(seq))
+    const memory = lookupMemory(profile, seq, session)
     if (!memory) continue
     if (memory.A >= aFloor) continue        // strong enough that recall will plausibly find it
     if (memory.claimability >= 1) continue  // already schematized; the claim survives on its own
-    atRisk.push({ seq, A: memory.A, kind: memory.kind, loadBearing: memory.loadBearing })
+    atRisk.push({
+      seq: Number(memory.seq ?? seq),
+      session: memory.session ?? session ?? null,
+      A: memory.A,
+      kind: memory.kind,
+      loadBearing: memory.loadBearing,
+      qValue: memory.qValue ?? 0.5,
+    })
   }
   return atRisk.sort((a, b) => Number(b.loadBearing) - Number(a.loadBearing) || a.A - b.A)
 }

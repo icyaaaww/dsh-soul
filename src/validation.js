@@ -3,7 +3,7 @@ import { resolve, sep, isAbsolute } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { fail, hash } from './util.js'
-import { repoOf, prefixOf, isClean } from './probe.js'
+import { repoOf, prefixOf, isClean, createDirtySnapshot, normalizeDepDirs } from './probe.js'
 
 const run = promisify(execFile)
 export function validationSettings(input = {}) {
@@ -53,10 +53,16 @@ export function holdoutVerdict(role, pair, settings) {
   return { ok: verdict.quality || verdict.efficiency || b.toolErrors < a.toolErrors, reason: 'no_transfer_gain' }
 }
 
-export async function verifierFingerprint(cwd, checks) {
+export async function verifierFingerprint(cwd, checks, { depDirs = [], excludePaths = null } = {}) {
   const entries = [], base = resolve(cwd)
+  const depSet = new Set(normalizeDepDirs(depDirs))
+  const excluded = excludePaths instanceof Set ? excludePaths : (Array.isArray(excludePaths) ? new Set(excludePaths) : null)
   let size = 0, count = 0
-  const visit = async path => {
+  const visit = async (path, { isRoot = false } = {}) => {
+    // Mounted depDirs may be skipped when descending into a parent directory, but any
+    // directly declared protectedPath (isRoot) MUST stay strictly symlink-forbidden.
+    if (!isRoot && depSet.has(path)) return
+    if (!isRoot && excluded?.has(path)) return
     const full = resolve(base, path)
     if (!full.startsWith(base + sep)) throw fail('invalid_verifier_paths')
     // Check every ancestor as well as the leaf: a symlinked directory must not redirect reads.
@@ -71,30 +77,57 @@ export async function verifierFingerprint(cwd, checks) {
     if (++count > 4000) throw fail('verifier_size_limit')
     if (info.isDirectory()) {
       entries.push([path, 'directory'])
-      for (const name of (await readdir(full)).sort()) await visit(path + '/' + name)
+      for (const name of (await readdir(full)).sort()) await visit(path + '/' + name, { isRoot: false })
     } else if (info.isFile()) {
       size += info.size
       if (size > 8_000_000) throw fail('verifier_size_limit')
       entries.push([path, hash((await readFile(full)).toString('base64'))])
     } else throw fail('invalid_verifier_file')
   }
-  for (const path of [...new Set(checks.flatMap(c => c.protectedPaths))].sort()) await visit(path)
+  for (const path of [...new Set(checks.flatMap(c => c.protectedPaths))].sort()) await visit(path, { isRoot: true })
   return hash(JSON.stringify({ checks, entries }))
 }
 
-export async function captureReplay(cwd, checks) {
-  checks = normalizeChecks(checks)
-  const repo = cwd && await repoOf(cwd)
-  if (!repo) throw fail('not_a_repo')
-  if (!(await isClean(repo))) throw fail('dirty_worktree')
-  const { stdout } = await run('git', ['-C', repo, 'rev-parse', 'HEAD'], { timeout: 8000, windowsHide: true })
-  const revision = stdout.trim(), prefix = await prefixOf(cwd)
-  const verifier = await verifierFingerprint(cwd, checks)
-  return Object.freeze({ repo, revision, prefix, checks, verifier, identity: hash(JSON.stringify({ revision, prefix, checks, verifier })) })
+async function untrackedUnderProtected(cwd, checks) {
+  const protectedPaths = [...new Set(checks.flatMap(c => c.protectedPaths))]
+  if (!protectedPaths.length) return null
+  try {
+    const { stdout } = await run('git', ['-C', cwd, 'ls-files', '--others', '--', ...protectedPaths], { timeout: 8000, windowsHide: true })
+    const lines = stdout.split(/\r?\n/).map(s => s.trim().replaceAll('\\', '/')).filter(Boolean)
+    return lines.length ? new Set(lines) : null
+  } catch { return null }
 }
 
-export async function assertVerifier(cwd, replay) {
-  if (await verifierFingerprint(cwd, replay.checks) !== replay.verifier) throw fail('verifier_modified', '验收文件或配置已改变，结果作废')
+export async function captureReplay(cwd, checks, { allowDirtySnapshot = false, depDirs = [] } = {}) {
+  checks = normalizeChecks(checks)
+  const normalizedDepDirs = normalizeDepDirs(depDirs)
+  const repo = cwd && await repoOf(cwd)
+  if (!repo) throw fail('not_a_repo')
+  const clean = await isClean(repo)
+  if (!clean && !allowDirtySnapshot) throw fail('dirty_worktree')
+  let revision
+  if (clean) {
+    const { stdout } = await run('git', ['-C', repo, 'rev-parse', 'HEAD'], { timeout: 8000, windowsHide: true })
+    revision = stdout.trim()
+  } else {
+    revision = await createDirtySnapshot(repo)
+  }
+  const prefix = await prefixOf(cwd)
+  const excludePaths = (!clean && allowDirtySnapshot) ? await untrackedUnderProtected(cwd, checks) : null
+  const verifier = await verifierFingerprint(cwd, checks, { depDirs: normalizedDepDirs, excludePaths })
+  return Object.freeze({
+    repo, revision, prefix, checks, verifier,
+    ...(clean ? {} : { dirtySnapshot: true }),
+    ...(normalizedDepDirs.length ? { depDirs: normalizedDepDirs } : {}),
+    identity: hash(JSON.stringify({ revision, prefix, checks, verifier })),
+  })
+}
+
+export async function assertVerifier(cwd, replay, { depDirs } = {}) {
+  const effectiveDepDirs = depDirs ?? replay.depDirs ?? []
+  if (await verifierFingerprint(cwd, replay.checks, { depDirs: effectiveDepDirs }) !== replay.verifier) {
+    throw fail('verifier_modified', '验收文件或配置已改变，结果作废')
+  }
 }
 
 const success = run => run?.ok === true && run.metrics?.complete === true && run.checks?.length > 0 && run.checks.every(c => c.ok === true)
@@ -138,6 +171,9 @@ export function compareTrials(pairs, { trials = 2, minimumGain = 0.2 } = {}) {
     if (verdict.quality) qualityWins++
     else if (verdict.efficiency) efficiencyWins++
   }
-  if (qualityWins !== pairs.length && efficiencyWins !== pairs.length) return reject('no_repeatable_gain')
-  return { ok: true, reason: qualityWins ? 'verified_quality_gain' : 'verified_efficiency_gain', trials: pairs.length, qualityWins, efficiencyWins }
+  if (qualityWins + efficiencyWins !== pairs.length) return reject('no_repeatable_gain')
+  const reason = qualityWins === pairs.length
+    ? 'verified_quality_gain'
+    : (efficiencyWins === pairs.length ? 'verified_efficiency_gain' : 'verified_mixed_gain')
+  return { ok: true, reason, trials: pairs.length, qualityWins, efficiencyWins }
 }

@@ -2,21 +2,29 @@ import { randomUUID } from 'node:crypto'
 import { bounded, fail, textBlocks } from './util.js'
 import { Recorder } from './observe.js'
 
-// DSH 0.2.1 public seam: local spawn activations, caller-owned result and disposal.
+// DSH >=0.2.1 / 0.3.0 public seam: local spawn activations, caller-owned result and disposal.
 // Register the exact child identity BEFORE startup: its first request may precede publication.
 export function createHostRunner(ctx, { backend = 'spawn', requestTimeoutMs = 60000, components } = {}) {
   const get = name => typeof ctx.get === 'function' ? ctx.get(name) : ctx[name]
   const pending = new Map(), recorder = new Recorder(), disposers = [], running = new Set()
   let stopped = false
+  const isLocalContinuable = provider => Boolean(provider?.continuable === true || provider?.prepareContinuable)
   const stateFor = agent => {
-    const agents = get('agents'), seen = new Set()
+    const agents = get('agents'), subagents = get('subagents'), seen = new Set()
     while (agent && !seen.has(agent.id)) {
       seen.add(agent.id)
       const state = pending.get(String(agent.id))
       if (state) return state
       const parentId = agent.session?.header?.parentSession
       const parent = parentId ? agents?.get(parentId) : null
-      if (!parent || !agents?.isOwnedBy?.(agent.id, parent)) return null
+      if (!parent) return null
+      if (typeof agents?.isOwnedBy === 'function') {
+        if (!agents.isOwnedBy(agent.id, parent)) return null
+      } else if (typeof subagents?.rootOf === 'function') {
+        try {
+          if (subagents.rootOf(agent) !== subagents.rootOf(parent)) return null
+        } catch { return null }
+      }
       agent = parent
     }
     return null
@@ -24,14 +32,17 @@ export function createHostRunner(ctx, { backend = 'spawn', requestTimeoutMs = 60
   const capability = parent => {
     const service = get('subagents'), agents = get('agents'), provider = service?.getProvider?.(backend)
     if (typeof service?.startActivation !== 'function' || typeof agents?.currentInitiator !== 'function') return { ok: false, reason: 'host_runner_unavailable' }
-    if (!provider?.prepareContinuable || provider.inheritsParentContext !== false || !provider.capabilities?.agentOptions) return { ok: false, reason: 'local_spawn_unavailable' }
+    if (!isLocalContinuable(provider) || provider.inheritsParentContext !== false || !provider.capabilities?.agentOptions) return { ok: false, reason: 'local_spawn_unavailable' }
     if (parent && agents.get(parent.id) !== parent) return { ok: false, reason: 'parent_unavailable' }
     return { ok: !stopped, backend, api: 'subagents.startActivation', supportedTargets: components?.supportedTargets ?? ['C1', 'C2', 'C3', 'C4'] }
   }
-  disposers.push(ctx.systemPrompt.context({ name: 'dsh-soul:probe:subagents.md', order: 960, interpolate: false,
+  const registerPrompt = opts => typeof ctx.systemPrompt?.section === 'function'
+    ? ctx.systemPrompt.section(opts)
+    : ctx.systemPrompt.context(opts)
+  disposers.push(registerPrompt({ name: 'dsh-soul:probe:subagents.md', order: 960, interpolate: false,
     text: ({ agent }) => { const state = stateFor(agent); return state && (state.delegation || state.childId !== String(agent.id)) ? state.files['subagents.md'] ?? '' : '' } }))
   for (const [path, order] of [['system.md', 900], ['guardrails.md', 910], ['tools.md', 920], ['memory.md', 950]]) {
-    disposers.push(ctx.systemPrompt.context({ name: `dsh-soul:probe:${path}`, order, interpolate: false,
+    disposers.push(registerPrompt({ name: `dsh-soul:probe:${path}`, order, interpolate: false,
       text: ({ agent }) => stateFor(agent)?.files[path] ?? '' }))
   }
   disposers.push(ctx.on('session/event', (session, event) => {
@@ -73,7 +84,9 @@ export function createHostRunner(ctx, { backend = 'spawn', requestTimeoutMs = 60
         if (state.signal.aborted) outcome = state.signal.reason?.code ?? 'cancelled'
         ticket.settle(outcome, usage)
         if (Number.isFinite(usage?.inputTokens) && Number.isFinite(usage?.outputTokens)) {
-          const tokens = usage.inputTokens + usage.outputTokens
+          const cacheRead = Number.isFinite(usage.cacheReadTokens) ? usage.cacheReadTokens : 0
+          const cacheWrite = Number.isFinite(usage.cacheWriteTokens) ? usage.cacheWriteTokens : 0
+          const tokens = usage.inputTokens + cacheRead + cacheWrite + usage.outputTokens
           state.tokens += tokens
           if (owner !== state) owner.tokens += tokens
         } else { state.unknownUsage = true; owner.unknownUsage = true }
@@ -100,10 +113,17 @@ export function createHostRunner(ctx, { backend = 'spawn', requestTimeoutMs = 60
     const abort = () => { if (activation && !cleanup) cleanup = activation.dispose(); cleanup?.catch(() => {}) }
     signal.addEventListener('abort', abort, { once: true })
     try {
-      activation = await get('subagents').startActivation({ provider: backend, childId, label: 'DSH Soul harness probe', delivery: 'caller', signal,
-        request: { parent, cwd, prompt: [{ type: 'text', text: task }],
-          agentOptions: { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) },
-          maxDepth: get('subagents').resolveMaxDepth() } })
+      const subagents = get('subagents')
+      const backendProvider = subagents.getProvider(backend)
+      const startFields = {
+        parent, cwd, prompt: [{ type: 'text', text: task }],
+        agentOptions: { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) },
+        maxDepth: subagents.resolveMaxDepth(),
+      }
+      const spec = backendProvider?.continuable === true
+        ? { provider: backend, childId, label: 'DSH Soul harness probe', delivery: 'caller', signal, ...startFields }
+        : { provider: backend, childId, label: 'DSH Soul harness probe', delivery: 'caller', signal, request: startFields }
+      activation = await subagents.startActivation(spec)
       if (signal.aborted) abort()
       const result = await activation.result
       signal.throwIfAborted()

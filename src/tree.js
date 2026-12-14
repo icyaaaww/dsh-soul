@@ -1,6 +1,6 @@
 import { readFileSync, readdirSync, statSync, lstatSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
-import { hash, bytes, bounded } from './util.js'
+import { hash, bytes, bounded, fail } from './util.js'
 import { skillOf } from './components.js'
 
 /**
@@ -24,6 +24,7 @@ export const COMPONENTS = {
 }
 
 export const TAX_TARGETS = Object.entries(COMPONENTS).filter(([, c]) => c.tax).map(([k]) => k)
+export const BULLET_TARGETS = Object.freeze(['C1', 'C2', 'C3', 'C4', 'C5'])
 export const targets = () => Object.keys(COMPONENTS)
 export const componentOf = path => Object.entries(COMPONENTS).find(([, c]) => c.dir ? path === c.path || path.startsWith(`${c.path}/`) : path === c.path)?.[0]
 
@@ -174,7 +175,286 @@ export function lint(path, text, { tree, blob } = {}) {
     try { if (!anchorsOf(text).length) problems.push(`${path} 缺少锚定区`) }
     catch (error) { problems.push(`${path} ${error.message}`) }
   }
+  if (BULLET_TARGETS.includes(key)) {
+    try {
+      const seenIds = new Set()
+      for (const b of parseBullets(text)) {
+        if (seenIds.has(b.id)) problems.push(`${path} 存在重复的原子条目 ID: ${b.id}`)
+        seenIds.add(b.id)
+      }
+    } catch { /* anchor_unclosed already reported above */ }
+  }
   return problems
+}
+
+// ---------------------------------------------------------------------------
+// ACE Grow-and-Refine atomic bullet playbooks (C1-C5).
+// Addressable bullets (`<!-- B:<id> --> - ...`) live strictly outside anchor
+// blocks and are updated via deterministic deltas to prevent context collapse.
+// ---------------------------------------------------------------------------
+
+const BULLET_LINE_RE = /^<!--\s*B:([A-Za-z0-9_-]{3,24})\s*-->\s*-\s+(.+)$/
+const PLAIN_BULLET_RE = /^\s*-\s+(.+)$/
+const BULLET_ID_RE = /^[A-Za-z0-9_-]{3,24}$/
+const PHASE_PREFIX_RE = /^\[phase:(localize|edit|verify|env)\]\s*/i
+const VALID_PHASES = new Set(['localize', 'edit', 'verify', 'env'])
+
+function anchorRanges(text) {
+  const ranges = []
+  let from = 0
+  for (;;) {
+    const start = text.indexOf(ANCHOR_BEGIN, from)
+    if (start < 0) break
+    const end = text.indexOf(ANCHOR_END, start)
+    if (end < 0) throw Object.assign(new Error('锚定区未闭合'), { code: 'anchor_unclosed' })
+    ranges.push({ start, end: end + ANCHOR_END.length })
+    from = end + ANCHOR_END.length
+  }
+  return ranges
+}
+
+function insideAnchor(offset, ranges) {
+  return ranges.some(r => offset >= r.start && offset < r.end)
+}
+
+function splitLinesWithOffsets(text) {
+  const rows = []
+  let pos = 0
+  while (pos < text.length) {
+    const lf = text.indexOf('\n', pos)
+    const cr = text.indexOf('\r', pos)
+    let end, eol
+    if (cr >= 0 && (lf < 0 || cr < lf)) {
+      if (lf === cr + 1) { end = cr; eol = '\r\n' }
+      else { end = cr; eol = '\r' }
+    } else if (lf >= 0) {
+      end = lf; eol = '\n'
+    } else {
+      end = text.length; eol = ''
+    }
+    rows.push({ line: text.slice(pos, end), eol, start: pos, end: end + eol.length })
+    pos = end + eol.length
+  }
+  return rows
+}
+
+/** Normalize bullet content for deterministic deduplication. */
+export function bulletFingerprint(text) {
+  return String(text ?? '')
+    .trim()
+    .normalize('NFKC')
+    .replace(/^-\s+/, '')
+    .replace(/\s+/g, ' ')
+    .replace(/[。.;；]+$/, '')
+    .toLowerCase()
+}
+
+function sanitizeBulletBody(text, phase) {
+  if (typeof text !== 'string' || !text.trim() || /[\r\n]/.test(text)) {
+    throw fail('invalid_bullet_edit', '原子条目正文必须为单行非空文本')
+  }
+  const cleaned = text.trim().replace(/^-\s+/, '').trim()
+  if (!cleaned) throw fail('invalid_bullet_edit', '原子条目正文为空')
+  if (cleaned.includes(ANCHOR_BEGIN) || cleaned.includes(ANCHOR_END) || /<!--\s*B:/i.test(cleaned)) {
+    throw fail('invalid_bullet_edit', '原子条目正文不得包含锚定或条目标记')
+  }
+  if (phase !== undefined && phase !== null && phase !== '') {
+    const p = String(phase).trim().toLowerCase()
+    if (!VALID_PHASES.has(p)) throw fail('invalid_bullet_edit', `未知阶段标记: ${phase}`)
+    if (!PHASE_PREFIX_RE.test(cleaned)) return `[phase:${p}] ${cleaned}`
+  }
+  return cleaned
+}
+
+/** Parse addressable ACE bullets (`<!-- B:<id> --> - ...`) outside anchor blocks. */
+export function parseBullets(text, { includeAnchored = false } = {}) {
+  const s = String(text ?? '')
+  const ranges = anchorRanges(s)
+  const rows = splitLinesWithOffsets(s)
+  const out = []
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
+    const match = BULLET_LINE_RE.exec(row.line)
+    if (!match) continue
+    const inAnchor = insideAnchor(row.start, ranges)
+    if (inAnchor && !includeAnchored) continue
+    const body = match[2].trim()
+    const pm = PHASE_PREFIX_RE.exec(body)
+    out.push({
+      id: match[1],
+      text: body,
+      phase: pm ? pm[1].toLowerCase() : null,
+      lineIndex: i,
+      line: row.line,
+      start: row.start,
+      end: row.end,
+      inAnchor,
+    })
+  }
+  return out
+}
+
+export function formatBullet(id, text, phase) {
+  if (!BULLET_ID_RE.test(String(id ?? ''))) throw fail('invalid_bullet_edit', `非法原子条目 ID: ${id}`)
+  return `<!-- B:${id} --> - ${sanitizeBulletBody(text, phase)}`
+}
+
+function verifyAnchorsUnchanged(baseText, nextText, path) {
+  if (path) {
+    checkAnchors(path, baseText, nextText)
+    return
+  }
+  const base = anchorsOf(baseText)
+  const next = anchorsOf(nextText)
+  if (base.length !== next.length || base.some((b, i) => b !== next[i])) {
+    throw fail('anchor_tampered', '锚定区内容被修改')
+  }
+}
+
+/**
+ * Apply one deterministic ACE atomic bullet delta (`ADD_BULLET`, `PATCH_BULLET`,
+ * `DEPRECATE_BULLET`) outside `<!-- ANCHOR:BEGIN/END -->`.
+ */
+export function applyBulletDelta(baseText, delta, { path } = {}) {
+  const op = String(delta?.type ?? '').toUpperCase()
+  if (!['ADD_BULLET', 'PATCH_BULLET', 'DEPRECATE_BULLET'].includes(op)) {
+    throw fail('invalid_bullet_edit', `未知原子条目操作: ${delta?.type}`)
+  }
+  if (path && !BULLET_TARGETS.includes(componentOf(path))) {
+    throw fail('invalid_bullet_edit', `${path} 不支持原子条目增量编辑`)
+  }
+  const base = String(baseText ?? '')
+  const ranges = anchorRanges(base)
+  const rows = splitLinesWithOffsets(base)
+  const eol = base.includes('\r\n') ? '\r\n' : '\n'
+
+  const allBullets = parseBullets(base, { includeAnchored: true })
+  const anchoredIds = new Set(allBullets.filter(b => b.inAnchor).map(b => b.id))
+  const outsideBullets = allBullets.filter(b => !b.inAnchor)
+  const outsideById = new Map(outsideBullets.map(b => [b.id, b]))
+  const existingIds = new Set(allBullets.map(b => b.id))
+
+  // Fingerprint map of all outside bullets (both annotated and plain `- ...` lines) for dedup.
+  const outsideFingerprints = new Map()
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
+    if (insideAnchor(row.start, ranges)) continue
+    const bm = BULLET_LINE_RE.exec(row.line)
+    if (bm) {
+      outsideFingerprints.set(bulletFingerprint(bm[2]), { id: bm[1], lineIndex: i })
+      continue
+    }
+    const pm = PLAIN_BULLET_RE.exec(row.line)
+    if (pm) outsideFingerprints.set(bulletFingerprint(pm[1]), { id: null, lineIndex: i })
+  }
+
+  if (op === 'ADD_BULLET') {
+    const body = sanitizeBulletBody(delta.text, delta.phase)
+    const fp = bulletFingerprint(body)
+    const dup = outsideFingerprints.get(fp)
+    if (dup) {
+      return { text: base, id: dup.id, op, changed: false, duplicate: true }
+    }
+    let id
+    if (delta.id !== undefined && delta.id !== null && delta.id !== '') {
+      id = String(delta.id)
+      if (!BULLET_ID_RE.test(id)) throw fail('invalid_bullet_edit', `非法原子条目 ID: ${id}`)
+      if (existingIds.has(id)) throw fail('bullet_exists', `原子条目 ID 已存在: ${id}`)
+    } else {
+      let attempt = 0
+      do {
+        id = hash(attempt ? `${fp}#${attempt}` : fp).slice(0, 8)
+        attempt++
+      } while (existingIds.has(id))
+    }
+    const bulletLine = `<!-- B:${id} --> - ${body}`
+    let nextText
+    if (!base) nextText = bulletLine + '\n'
+    else if (base.endsWith('\n') || base.endsWith('\r')) nextText = base + bulletLine + eol
+    else nextText = base + eol + bulletLine
+    verifyAnchorsUnchanged(base, nextText, path)
+    return { text: nextText, id, op, changed: true, duplicate: false }
+  }
+
+  const id = String(delta.id ?? '')
+  if (!BULLET_ID_RE.test(id)) throw fail('invalid_bullet_edit', `非法原子条目 ID: ${id}`)
+  if (anchoredIds.has(id)) throw fail('anchor_tampered', `不得修改锚定区内的条目: ${id}`)
+  const target = outsideById.get(id)
+  if (!target) throw fail('bullet_not_found', `未找到原子条目: ${id}`)
+
+  if (op === 'PATCH_BULLET') {
+    const body = sanitizeBulletBody(delta.text, delta.phase)
+    const fp = bulletFingerprint(body)
+    const dup = outsideFingerprints.get(fp)
+    if (dup && dup.lineIndex !== target.lineIndex) {
+      throw fail('bullet_duplicate', `修订后的条目与已有条目重复: ${id}`)
+    }
+    rows[target.lineIndex] = { ...rows[target.lineIndex], line: `<!-- B:${id} --> - ${body}` }
+    const nextText = rows.map(r => r.line + r.eol).join('')
+    verifyAnchorsUnchanged(base, nextText, path)
+    return { text: nextText, id, op, changed: nextText !== base, duplicate: false }
+  }
+
+  // DEPRECATE_BULLET: remove only the target bullet line outside anchors.
+  const kept = rows.filter((_, i) => i !== target.lineIndex)
+  const nextText = kept.map(r => r.line + r.eol).join('')
+  verifyAnchorsUnchanged(base, nextText, path)
+  return { text: nextText, id, op, changed: nextText !== base, duplicate: false }
+}
+
+/** Apply a sequence of ACE atomic bullet deltas deterministically. */
+export function applyBulletDeltas(baseText, deltas, opts = {}) {
+  let text = String(baseText ?? '')
+  const applied = [], skipped = []
+  for (const delta of deltas ?? []) {
+    const res = applyBulletDelta(text, delta, opts)
+    text = res.text
+    if (res.duplicate) skipped.push({ op: res.op, id: res.id, reason: 'duplicate' })
+    else if (res.changed) applied.push({ op: res.op, id: res.id })
+    else skipped.push({ op: res.op, id: res.id, reason: 'unchanged' })
+  }
+  return { text, applied, skipped, bullets: parseBullets(text) }
+}
+
+/** Deterministically deduplicate matching ACE bullets outside anchor blocks. */
+export function dedupeBullets(text, { path } = {}) {
+  const base = String(text ?? '')
+  const ranges = anchorRanges(base)
+  const rows = splitLinesWithOffsets(base)
+  const seenIds = new Set(), seenFp = new Set()
+  const kept = []
+  for (const row of rows) {
+    if (insideAnchor(row.start, ranges)) { kept.push(row); continue }
+    const bm = BULLET_LINE_RE.exec(row.line)
+    if (bm) {
+      const id = bm[1], fp = bulletFingerprint(bm[2])
+      if (seenIds.has(id) || seenFp.has(fp)) continue
+      seenIds.add(id); seenFp.add(fp)
+      kept.push(row)
+      continue
+    }
+    const pm = PLAIN_BULLET_RE.exec(row.line)
+    if (pm) seenFp.add(bulletFingerprint(pm[1]))
+    kept.push(row)
+  }
+  const nextText = kept.map(r => r.line + r.eol).join('')
+  verifyAnchorsUnchanged(base, nextText, path)
+  return nextText
+}
+
+/** Diff addressable ACE bullets between two revisions of a component file. */
+export function diffBullets(baseText, nextText) {
+  const a = new Map(parseBullets(baseText ?? '').map(b => [b.id, b]))
+  const b = new Map(parseBullets(nextText ?? '').map(b => [b.id, b]))
+  const added = [], patched = [], deprecated = []
+  for (const [id, item] of b) {
+    if (!a.has(id)) added.push(id)
+    else if (a.get(id).text !== item.text) patched.push(id)
+  }
+  for (const id of a.keys()) {
+    if (!b.has(id)) deprecated.push(id)
+  }
+  return { added, patched, deprecated }
 }
 
 // ---------------------------------------------------------------------------

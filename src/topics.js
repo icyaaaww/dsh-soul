@@ -91,16 +91,32 @@ function groupsFor(store, scope) {
     }
   }
 
+  const qOf = node => Number.isFinite(Number(node.q_value)) ? Number(node.q_value) : 0.5
   const groups = []
   for (const group of candidates.values()) {
     const members = [...group.members.values()].filter(node => byId.has(node.id))
-    // Publish only nontrivial groups within the fixed expansion cap.
-    if (members.length < 2 || members.length > MAX_MEMBERS) continue
-    members.sort((a, b) => String(a.session).localeCompare(String(b.session)) || a.seq - b.seq || a.id.localeCompare(b.id))
+    // Publish nontrivial groups; hot modules with > MAX_MEMBERS are prioritized and truncated
+    // instead of vanishing.
+    if (members.length < 2) continue
+    let selected = members
+    let truncated = 0
+    if (members.length > MAX_MEMBERS) {
+      members.sort((a, b) =>
+        (Number(Boolean(b.pin)) - Number(Boolean(a.pin)))
+        || (qOf(b) - qOf(a))
+        || ((Number(b.seen) || 0) - (Number(a.seen) || 0))
+        || String(a.session).localeCompare(String(b.session))
+        || a.seq - b.seq
+        || a.id.localeCompare(b.id))
+      truncated = members.length - MAX_MEMBERS
+      selected = members.slice(0, MAX_MEMBERS)
+    } else {
+      selected.sort((a, b) => String(a.session).localeCompare(String(b.session)) || a.seq - b.seq || a.id.localeCompare(b.id))
+    }
     const id = topicId(scope, group.key)
-    groups.push({ id, label: group.label, count: members.length, key: group.key, members })
+    groups.push({ id, label: group.label, count: selected.length, truncated, key: group.key, members: selected })
   }
-  return groups.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label) || a.id.localeCompare(b.id))
+  return groups.sort((a, b) => (b.count + b.truncated) - (a.count + a.truncated) || a.label.localeCompare(b.label) || a.id.localeCompare(b.id))
 }
 
 /** Compute current topics without persisting a second, potentially stale representation. */
@@ -115,7 +131,7 @@ export function listTopics(store, scope, query = '', limit = 8) {
   const max = Number.isFinite(Number(limit)) ? Math.max(0, Math.min(MAX_LIST, Math.floor(Number(limit)))) : 8
   const groups = groupsFor(store, scope)
   const exact = text ? groups.filter(group => group.label.toLowerCase() === text) : []
-  if (exact.length) return exact.slice(0, max).map(({ id, label, count }) => ({ id, label, count }))
+  if (exact.length) return exact.slice(0, max).map(({ id, label, count, truncated }) => ({ id, label, count, truncated }))
   if (!max) return []
   return groups
     .filter(group => {
@@ -128,7 +144,7 @@ export function listTopics(store, scope, query = '', limit = 8) {
       return group.members.some(node => node.claim.toLowerCase().includes(text))
     })
     .slice(0, max)
-    .map(({ id, label, count }) => ({ id, label, count }))
+    .map(({ id, label, count, truncated }) => ({ id, label, count, truncated }))
 }
 
 /** Expand one still-current topic and dereference each node's exact session/seq source. */
@@ -149,7 +165,7 @@ export function expandTopic(store, scope, id) {
       excerpt: span && span.session === session && Number(span.seq) === seq ? bounded(span.text, 240) : null,
     }
   })
-  return { id: group.id, label: group.label, members }
+  return { id: group.id, label: group.label, members, truncated: group.truncated }
 }
 
 export const TOPIC_MEMBER_LIMIT = MAX_MEMBERS

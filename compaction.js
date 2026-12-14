@@ -1,10 +1,10 @@
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { createSkeletonEngine } from './src/compaction.js'
+import { closeCompactionStores, createSkeletonEngine } from './src/compaction.js'
 
 export const name = 'dsh-soul-compaction'
-export const inject = ['llm', 'tokenMeter', 'sessions']
+export const inject = ['llm', 'tokenMeter', 'sessions', 'sessionProjections']
 
 // Resolve after the host installs its profile module mapping, not at module evaluation.
 // The default backend must be removed before mounting this replacement.
@@ -30,5 +30,10 @@ export async function apply(ctx, config = {}) {
   const fiber = ctx.plugin(createSkeletonEngine(Base), config)
   await fiber.await()
   if (fiber.state !== 2) throw new Error('图压缩后端未启动，请检查宿主服务及是否仍挂载默认压缩后端')
-  return () => fiber.dispose()
+  const unsubDispose = typeof ctx.on === 'function' ? ctx.on('dispose', () => closeCompactionStores()) : null
+  return () => {
+    try { unsubDispose?.() } catch { /* ignore */ }
+    closeCompactionStores()
+    return fiber.dispose()
+  }
 }

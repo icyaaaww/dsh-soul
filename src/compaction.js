@@ -1,21 +1,70 @@
 import { existsSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { bounded, projectScope } from './util.js'
 import { buildDirectory } from './directory.js'
+import { memoryProfile } from './consolidation.js'
 import { compact, extract, normalize } from './skeleton.js'
 import { Store } from './store.js'
 
 /**
- * Read-only access to the knowledge graph for compression.
+ * Path-keyed cache of read-only stores for standalone compaction fallback.
  *
- * The compressor is a separate plugin from the memory plugin, so the two hand off through one
- * environment variable rather than a shared service. Without the database the backend still
- * compacts — it just loses the graph weighting.
+ * When mounted alongside `dsh-soul`, compaction prefers the Cordis `dshSoulBridge` service
+ * (`{ store, flush(sessionId) }`). When mounted standalone, each DB path gets its own
+ * read-only `Store` entry so standalone compaction never races Schema v10 migrations or
+ * leaks a global singleton across databases/disposals.
  */
-let sharedStore = null
-function graphStore() {
-  const file = process.env.DSH_SOUL_DATABASE
-  if (!file || !existsSync(file)) return null
-  try { sharedStore ??= new Store(file); return sharedStore } catch { return null }
+const storeCache = new Map()
+
+function cacheKeyOf(file) {
+  return file === ':memory:' ? file : resolve(file)
+}
+
+function resolveBridge(ctx) {
+  if (!ctx || typeof ctx !== 'object') return null
+  const bridge = typeof ctx.get === 'function' ? ctx.get('dshSoulBridge') : ctx.dshSoulBridge
+  return bridge && typeof bridge === 'object' ? bridge : null
+}
+
+/** Close and evict one cached read-only store (or all cached stores when `filePath` is omitted). */
+export function closeCompactionStores(filePath = null) {
+  if (filePath) {
+    const key = cacheKeyOf(filePath)
+    const store = storeCache.get(key)
+    if (store) {
+      storeCache.delete(key)
+      try { store.close?.() } catch { /* ignore */ }
+    }
+    return
+  }
+  for (const store of storeCache.values()) {
+    try { store.close?.() } catch { /* ignore */ }
+  }
+  storeCache.clear()
+}
+
+export function compactionStoreCacheSize() {
+  return storeCache.size
+}
+
+function graphStore({ store = null, dbPath = null } = {}) {
+  if (store) return store
+  const file = dbPath ?? process.env.DSH_SOUL_DATABASE
+  if (!file) return null
+  const key = cacheKeyOf(file)
+  if (!existsSync(file)) {
+    closeCompactionStores(file)
+    return null
+  }
+  const cached = storeCache.get(key)
+  if (cached) return cached
+  try {
+    const opened = new Store(file, { readOnly: true })
+    storeCache.set(key, opened)
+    return opened
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -26,8 +75,8 @@ function graphStore() {
  * map by node seq and looked it up by block seq; the two numbering spaces never met, so the
  * weighting fell on arbitrary blocks. Entities are the one key both sides share.
  */
-export function graphBoost(agent) {
-  const store = graphStore()
+export function graphBoost(agent, options = {}) {
+  const store = graphStore(options)
   const cwd = agent?.session?.header?.cwd
   if (!store || !cwd) return null
   try {
@@ -58,32 +107,134 @@ export function graphBoost(agent) {
 }
 
 /**
+ * Build a session-scoped consolidation profile lazily for `compact()` fallback.
+ */
+export function compactionMemoryProfile(agent, options = {}) {
+  const store = graphStore(options)
+  const cwd = agent?.session?.header?.cwd
+  if (!store || !cwd) return null
+  try {
+    const scope = projectScope({ id: agent.session.id, header: { cwd } })
+    const profile = memoryProfile(store, scope, Date.now(), { session: agent?.session?.id ?? null })
+    return profile.nodes > 0 ? profile : null
+  } catch {
+    return null
+  }
+}
+
+const hasValidSeq = value => Number.isInteger(value) && value >= 0
+const messageIdOf = msg => {
+  const raw = msg?.id ?? msg?.messageId ?? null
+  return (typeof raw === 'string' && raw.length > 0) || Number.isInteger(raw) ? String(raw) : null
+}
+const eventIdOf = event => {
+  const raw = event?.id ?? event?.data?.message?.id ?? event?.message?.id ?? null
+  return (typeof raw === 'string' && raw.length > 0) || Number.isInteger(raw) ? String(raw) : null
+}
+const cheapMatch = (a, b) => {
+  if (!a || !b) return false
+  if (a.role !== b.role) return false
+  if (typeof a.content === 'string' || typeof b.content === 'string') return a.content === b.content
+  if (Array.isArray(a.content) !== Array.isArray(b.content)) return false
+  if (Array.isArray(a.content) && a.content.length !== b.content.length) return false
+  return true
+}
+
+/**
  * Host event seqs for the messages of a compaction input.
  *
- * The backend receives derived messages without positions, while `soul_expand` reads the session
- * by event seq. Without this the directory card printed block indices of the span as if they were
- * seqs, and expanding `[12-30]` returned unrelated events. The host derives each surface node with
- * `deriveEventMessage`; matching those derivations in order recovers each message's seq. Any
- * mismatch returns null — a wrong pointer is worse than none.
+ * Fast-paths in order:
+ *   1. Direct `message.seq` / `event.seq` subsequence match against `session.surface.nodes` (0 stringify)
+ *   2. Direct message `id` match against surface events / derived messages (0 stringify)
+ *   3. Lazy `JSON.stringify` match gated by cheap role/content pre-checks
+ *
+ * Any mismatch returns null — a wrong pointer is worse than none.
  */
 export function alignSeqs(messages, session) {
-  if (!Array.isArray(messages) || !session?.surface?.nodes || typeof session.eventAt !== 'function'
-    || typeof session.deriveEventMessage !== 'function') return null
-  const key = message => { try { return JSON.stringify(message) } catch { return null } }
+  if (!Array.isArray(messages) || !session?.surface?.nodes) return null
+  if (!messages.length) {
+    return (typeof session.eventAt === 'function' && typeof session.deriveEventMessage === 'function') ? [] : null
+  }
+
+  const surfaceSeqs = []
+  for (const seq of session.surface.nodes) surfaceSeqs.push(Number(seq))
+
+  // Fast path 1: messages already carry explicit host event `seq`.
+  if (messages.every(message => hasValidSeq(message?.seq))) {
+    const out = []
+    let cursor = 0
+    for (const message of messages) {
+      const target = message.seq
+      while (cursor < surfaceSeqs.length && surfaceSeqs[cursor] !== target) cursor++
+      if (cursor >= surfaceSeqs.length) return null
+      out.push(surfaceSeqs[cursor])
+      cursor++
+    }
+    return out
+  }
+
+  if (typeof session.eventAt !== 'function') return null
+
+  // Fast path 2: every message carries a stable `id` (matched against event.id or derived.id).
+  const wantedIds = messages.map(messageIdOf)
+  if (wantedIds.every(Boolean)) {
+    const out = []
+    let cursor = 0
+    let sawSurfaceId = false
+    for (const wantedId of wantedIds) {
+      let matched = false
+      while (cursor < surfaceSeqs.length) {
+        const seq = surfaceSeqs[cursor++]
+        let event = null
+        try { event = session.eventAt(seq) } catch { event = null }
+        let candidateId = eventIdOf(event)
+        if (!candidateId && typeof session.deriveEventMessage === 'function') {
+          let derivedMsg = null
+          try { derivedMsg = session.deriveEventMessage(event) } catch { derivedMsg = null }
+          candidateId = messageIdOf(derivedMsg)
+        }
+        if (candidateId) sawSurfaceId = true
+        if (candidateId === wantedId) {
+          out.push(seq)
+          matched = true
+          break
+        }
+      }
+      if (!matched) {
+        if (sawSurfaceId) return null
+        break
+      }
+    }
+    if (out.length === messages.length) return out
+  }
+
+  if (typeof session.deriveEventMessage !== 'function') return null
+
+  // Fallback: match derived messages in order, computing JSON.stringify lazily only when shape matches.
+  const stringify = message => { try { return JSON.stringify(message) } catch { return null } }
   const derived = []
-  for (const seq of session.surface.nodes) {
+  for (const seq of surfaceSeqs) {
     let message = null
     try { message = session.deriveEventMessage(session.eventAt(seq)) } catch { message = null }
-    if (message) derived.push({ seq: Number(seq), key: key(message) })
+    if (message) derived.push({ seq, message, key: undefined })
   }
   const out = []
   let cursor = 0
   for (const message of messages) {
-    const wanted = key(message)
-    while (cursor < derived.length && derived[cursor].key !== wanted) cursor++
-    if (cursor >= derived.length) return null
-    out.push(derived[cursor].seq)
-    cursor++
+    let wanted = undefined
+    let found = false
+    while (cursor < derived.length) {
+      const entry = derived[cursor++]
+      if (!cheapMatch(entry.message, message)) continue
+      if (wanted === undefined) wanted = stringify(message)
+      if (entry.key === undefined) entry.key = stringify(entry.message)
+      if (entry.key === wanted) {
+        out.push(entry.seq)
+        found = true
+        break
+      }
+    }
+    if (!found) return null
   }
   return out
 }
@@ -183,7 +334,7 @@ export const MIN_COMPACTABLE_SPAN_BYTES = 1200
  * framing is paid by the caller, not by this card, so a span smaller than the framing can
  * never shrink — failing loudly there is better than committing a checkpoint that grew.
  */
-export function skeletonSummarize(input, { mode = 'directory', budget = budgetFor(input), boost = null, seqs = null } = {}) {
+export function skeletonSummarize(input, { mode = 'directory', budget = budgetFor(input), boost = null, seqs = null, memory = null } = {}) {
   const span = spanBytes(input)
   if (span < MIN_COMPACTABLE_SPAN_BYTES) {
     throw new Error(`跨度仅 ${span} bytes，小于可压缩下限 ${MIN_COMPACTABLE_SPAN_BYTES}（checkpoint 固定开销所致）`)
@@ -204,7 +355,12 @@ export function skeletonSummarize(input, { mode = 'directory', budget = budgetFo
     const directory = buildDirectory(blocks, { budget: Math.max(200, limit - pinnedBytes - 1), addressable: Array.isArray(seqs) })
     if (directory.entries.length >= 2) text = [pinnedText, directory.text].filter(Boolean).join('\n')
   }
-  if (!text) text = compact({ events, budget: limit, scope: 'compaction', boost }).text.trim()
+  if (!text) {
+    // Evaluate graphBoost() and memoryProfile() lazily ONLY when directory mode falls back to compact().
+    const resolvedBoost = typeof boost === 'function' ? boost() : boost
+    const resolvedMemory = typeof memory === 'function' ? memory() : memory
+    text = compact({ events, budget: limit, scope: 'compaction', boost: resolvedBoost, memory: resolvedMemory }).text.trim()
+  }
   if (!text) throw new Error('跨度没有可提炼的结构，放弃压缩而不是提交一个空 checkpoint')
   if (Buffer.byteLength(text) > ceiling) {
     throw new Error(`骨架 ${Buffer.byteLength(text)} bytes 超过跨度的 45%（${ceiling}），放弃压缩`)
@@ -213,10 +369,8 @@ export function skeletonSummarize(input, { mode = 'directory', budget = budgetFo
   return {
     summary,
     rawOutput: summary,
-    llmStreamCall: false,
     provider: '',
     model: '',
-    maxTokens: 0,
   }
 }
 
@@ -231,18 +385,43 @@ export function createSkeletonEngine(Base) {
   return class SkeletonCompactionEngine extends Base {
     // The base class owns configuration, the durable lock, replay and surface replacement.
     // Only `summarize` is ours.
-    constructor(ctx, config = {}) { super(ctx, config) }
+    constructor(ctx, config = {}) {
+      super(ctx, config)
+      this._soulCtx = ctx
+      if (typeof ctx?.on === 'function') {
+        this._unsubSoulDispose = ctx.on('dispose', () => closeCompactionStores())
+      }
+    }
 
     async summarize(input, agent, signal) {
       signal?.throwIfAborted?.()
       if (!Array.isArray(input?.messages) || !input.messages.length) {
         throw new Error('compaction 需要可重放的消息前缀')
       }
-      const result = skeletonSummarize(input, { budget: budgetFor(input), boost: graphBoost(agent), seqs: alignSeqs(input.messages, agent?.session) })
+      const bridge = resolveBridge(this.ctx ?? this._soulCtx)
+      const sessionId = agent?.session?.id
+      if (bridge && typeof bridge.flush === 'function' && sessionId) {
+        try { await bridge.flush(sessionId) } catch { /* fail-open: never block compaction */ }
+        signal?.throwIfAborted?.()
+      }
+      const bridgeStore = bridge?.store ?? null
+      const result = skeletonSummarize(input, {
+        budget: budgetFor(input),
+        boost: () => graphBoost(agent, { store: bridgeStore }),
+        memory: () => compactionMemoryProfile(agent, { store: bridgeStore }),
+        seqs: alignSeqs(input.messages, agent?.session),
+      })
       // Re-check after building: a cancellation between selection and return must not produce
       // a checkpoint that the caller then aborts halfway through writing.
       signal?.throwIfAborted?.()
       return result
+    }
+
+    dispose() {
+      try { this._unsubSoulDispose?.() } catch { /* ignore */ }
+      this._unsubSoulDispose = null
+      closeCompactionStores()
+      return super.dispose?.()
     }
   }
 }

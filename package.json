@@ -1,7 +1,7 @@
 {
   "name": "dsh-soul",
-  "version": "2.3.0",
-  "description": "Memory skeleton and graph compaction for DSH: recover what compression removed",
+  "version": "3.0.0",
+  "description": "Local-first, KV-cache-preserving, self-healing memory & experience compiler for DSH (v3.0)",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -21,7 +21,7 @@
   },
   "engines": {
     "node": ">=24",
-    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+    "dsh": ">=0.2.1-rc.2 <0.4.0-0"
   },
   "dsh": {
     "bundle": {
@@ -64,7 +64,7 @@
     "evolution"
   ],
   "peerDependencies": {
-    "@deepseek-ai/dsh-compaction-basic": ">=0.2.1-rc.2 <0.3.0-0"
+    "@deepseek-ai/dsh-compaction-basic": ">=0.2.1-rc.2 <0.4.0-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-compaction-basic": {

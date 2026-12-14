@@ -44,7 +44,7 @@ function longConversation() {
 test('the summarizer returns the backend envelope without calling a model', () => {
   const input = longConversation()
   const result = skeletonSummarize(input)
-  assert.equal(result.llmStreamCall, false)
+  assert.equal(result.llmStreamCall, undefined)
   assert.equal(result.summary.length, 1)
   assert.equal(result.summary[0].type, 'text')
   assert.match(result.summary[0].text, /package\.json/)
@@ -66,7 +66,7 @@ test('the engine subclass keeps the base constructor contract and overrides only
   assert.deepEqual(engine.config, { thresholdRatio: 0.8 })
 
   const out = await engine.summarize(longConversation(), null, undefined)
-  assert.equal(out.llmStreamCall, false)
+  assert.equal(out.llmStreamCall, undefined)
   assert.match(out.summary[0].text, /package\.json/)
 })
 

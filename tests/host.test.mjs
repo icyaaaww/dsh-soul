@@ -9,24 +9,21 @@ import { execFileSync } from 'node:child_process'
 import { createHostRunner } from '../src/host-runner.js'
 import { hostProbe } from '../src/host-probe.js'
 import { readDefaults } from '../src/harness.js'
+import { loadDshHost } from './dsh-host-helper.mjs'
 const pluginModule = await import(process.env.DSH_SOUL_TEST_ENTRY ?? new URL('../index.js', import.meta.url).href)
 import { projectScope } from '../src/util.js'
 
 const manifest = process.env.DSH_TEST_PACKAGE
-test('real DSH: spawn integration on 0.2.1, explicit refusal on 0.2.0', { skip: !manifest, timeout: 90000 }, async () => {
-  const req = createRequire(resolve(manifest)), load = name => import(pathToFileURL(req.resolve('@deepseek-ai/' + name)).href)
-  const hostVersion = JSON.parse(readFileSync(manifest, 'utf8')).version
+test('real DSH: spawn integration on >=0.2.1 / 0.3.0, explicit refusal on 0.2.0', { skip: !manifest, timeout: 90000 }, async () => {
+  const host = await loadDshHost(manifest)
+  const { load, version: hostVersion } = host
   if (process.env.DSH_TEST_VERSION) assert.equal(hostVersion, process.env.DSH_TEST_VERSION)
   const { Context } = await load('cordis')
-  const { SessionStore } = await load('dsh-session')
-  const { SessionProjectionRegistry } = await load('dsh-session-projection')
   const { AgentRegistry } = await load('dsh-agent')
-  const { AgentLoop } = await load('dsh-agent-loop')
   const { SystemPrompt } = await load('dsh-system-prompt')
-  const { ToolRuntime } = await load('dsh-tools')
-  const { LlmRuntime, LlmAdapter } = await load('dsh-llm')
+  const { LlmRuntime, LlmAdapter, createUserMessage } = await load('dsh-llm')
   const { default: SubagentRuntime } = await load('dsh-subagent')
-  if (JSON.parse(readFileSync(manifest, 'utf8')).version === '0.2.0-rc.2') {
+  if (hostVersion === '0.2.0-rc.2') {
     assert.equal(typeof SubagentRuntime.prototype.startActivation, 'undefined')
     const ctx = new Context()
     new SystemPrompt(ctx, { includeHarnessIdentity: false })
@@ -41,31 +38,36 @@ test('real DSH: spawn integration on 0.2.1, explicit refusal on 0.2.0', { skip: 
   const { CommandRuntime } = await load('dsh-commands')
   const { SkillRegistry } = await load('dsh-skill')
   const skillTool = await load('dsh-tool-skill')
-  const { createUserMessage } = await load('dsh-llm')
   // 0.2.0 only checks peerDependencies; engines.dsh is enforced by the newer host.
   const { evaluatePluginCompatibility } = await load('dsh-app-boot')
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(evaluatePluginCompatibility(pkg, {}, '0.2.1-rc.2'), undefined)
+  assert.equal(evaluatePluginCompatibility(pkg, {}, '0.3.0-rc.2'), undefined)
   assert.notEqual(evaluatePluginCompatibility(pkg, {}, '0.2.0-rc.2'), undefined)
-  const spawnProvider = await load('dsh-subagent-spawn-in-process')
   const dir = mkdtempSync(join(tmpdir(), 'evolve-real-host-'))
   const git = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', windowsHide: true })
   git('init', '-q'); writeFileSync(join(dir, 'README.md'), 'host integration fixture\n')
   writeFileSync(join(dir, '.gitignore'), 'result.txt\n')
   git('add', '.'); git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture')
   const ctx = new Context()
-  new SessionStore(ctx); new SessionProjectionRegistry(ctx)
-  new SystemPrompt(ctx, { includeHarnessIdentity: false, includeRuntimeContext: true })
-  new LocalFileSystem(ctx, { cwd: dir, diffBasisMaxBytes: 1048576 }); new WorkingDirectoryService(ctx, { defaultDirectory: dir })
-  const agents = new AgentRegistry(ctx), tools = new ToolRuntime(ctx), llm = new LlmRuntime(ctx)
-  const commands = new CommandRuntime(ctx)
-  const skills = new SkillRegistry(ctx)
-  skillTool.apply(ctx)
-  new AgentLoop(ctx, { agents: [], maxParallelToolCalls: { get: () => 1 } })
-  new SubagentRuntime(ctx, { maxDepth: { get: () => 3 }, maxActiveSubagents: { get: () => 8 } })
-  spawnProvider.apply(ctx, { providerName: 'spawn' })
+  await host.mountSessionCore(ctx)
+  await host.mount(ctx, SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true })
+  await host.mount(ctx, LocalFileSystem, { cwd: dir, diffBasisMaxBytes: 1048576 })
+  await host.mount(ctx, WorkingDirectoryService, { defaultDirectory: dir })
+  await host.mount(ctx, AgentRegistry)
+  const agents = ctx.get('agents')
+  const tools = await host.mountTools(ctx)
+  await host.mount(ctx, LlmRuntime)
+  const llm = ctx.get('llm')
+  await host.mount(ctx, CommandRuntime)
+  const commands = ctx.get('commands')
+  await host.mount(ctx, SkillRegistry)
+  const skills = ctx.get('skills')
+  await host.mount(ctx, skillTool)
+  await host.mountAgentLoop(ctx, { maxParallelToolCalls: 1 })
+  await host.mountSubagents(ctx, { maxDepth: 3, maxActiveSubagents: 8 })
   if (process.env.DSH_EVOLVE_DEBUG) ctx.on('session/event', (s, e) => console.error(s.id, e.type, JSON.stringify(e.data).slice(0, 1200)))
-  await new Promise(resolve => setImmediate(resolve))
+  await host.settle()
   let requests = [], toolCwd, mode = 'normal', started, edits = 0
   class LocalAdapter extends LlmAdapter {
     async *stream(options) {
@@ -89,8 +91,8 @@ test('real DSH: spawn integration on 0.2.1, explicit refusal on 0.2.0', { skip: 
         })
         return
       }
-      const taskUser = options.messages.findLastIndex(m => m.role === 'user' && m.source?.kind === 'user')
-      if (mode === 'component-probe' && JSON.stringify(options.messages[taskUser]).includes('component-run')) {
+      const taskUser = options.messages.findLastIndex(m => m.role === 'user' && !['runtime-context', 'skill-catalog'].includes(m.source?.kind))
+      if (mode === 'component-probe' && taskUser >= 0 && JSON.stringify(options.messages[taskUser]).includes('component-run')) {
         const completed = options.messages.slice(taskUser + 1).filter(m => m.role === 'tool').length
         const actions = [
           ['skill', {name:'soul-build-check'}],
@@ -131,7 +133,7 @@ test('real DSH: spawn integration on 0.2.1, explicit refusal on 0.2.0', { skip: 
   tools.register({ name: 'fixture_write', description: 'Write fixture output', parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: { schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }, render: (_, value) => [{ type: 'text', text: value.text }] },
     execute: async (_, exec) => {
-      toolCwd = ctx.workingDirectory.get(exec.agent.session)
+      toolCwd = ctx.get('workingDirectory').get(exec.agent.session)
       if (mode === 'baseline') throw new Error('invalid parameters')
       const expected = edits <= 1 ? '检查参数，失败时停止并报告原因。' : '先检查参数，失败时停止并报告原因。'
       const correct = mode !== 'evolution' || JSON.stringify(requests.at(-1).messages).includes(expected)
@@ -141,8 +143,11 @@ test('real DSH: spawn integration on 0.2.1, explicit refusal on 0.2.0', { skip: 
   tools.register({name:'fixture_native_delegate',description:'Use native host delegation',parameters:{type:'object',properties:{},additionalProperties:false},
     output:{schema:{type:'object',properties:{text:{type:'string'}},required:['text']},render:(_,v)=>[{type:'text',text:v.text}]},
     async execute(_,exec) {
-      const activation = await ctx.subagents.startActivation({provider:'spawn',childId:'native-fixture-'+requests.length,label:'Native fixture',delivery:'caller',signal:exec.signal,
-        request:{parent:exec.agent,cwd:ctx.workingDirectory.get(exec.agent.session),prompt:[{type:'text',text:'native-child'}],agentOptions:{provider:'local-test',model:'fixture'},maxDepth:3}})
+      const activation = await host.startSubagent(ctx.get('subagents'), {
+        provider:'spawn', childId:'native-fixture-'+requests.length, label:'Native fixture', delivery:'caller', signal:exec.signal,
+        parent:exec.agent, cwd:ctx.get('workingDirectory').get(exec.agent.session), prompt:[{type:'text',text:'native-child'}],
+        agentOptions:{provider:'local-test',model:'fixture'}, maxDepth:3,
+      })
       try {return {text:(await activation.result).stopReason}} finally {await activation.dispose()}
     }})
   const parent = await agents.create({ sessionId: 'test-parent', meta: { cwd: dir }, agentOptions: { provider: 'local-test', model: 'fixture' } })
@@ -200,7 +205,7 @@ test('real DSH: spawn integration on 0.2.1, explicit refusal on 0.2.0', { skip: 
     const fiber = ctx.plugin({ ...pluginModule, apply(context, config) { handle = pluginModule.apply(context, config); return handle } },
       { enabled: true, profile: 'test', database: ':memory:', provider: 'local-test', model: 'fixture',
       checks: input.checks, cooldownTurns: 0, shadowWindow: 2 })
-    await fiber.inertia
+    await (fiber.await ? fiber.await() : fiber.inertia)
     assert.equal(fiber.state, 2)
     const command = async text => (await commands.execute(parent.agent, '/evolve ' + text, [], new AbortController().signal)).result
     const turn = async text => {
@@ -264,7 +269,7 @@ test('real DSH: spawn integration on 0.2.1, explicit refusal on 0.2.0', { skip: 
       const augmentedRev = handle.store.putRev(scope,upgraded,{parent:stable.rev,state:'stable',reason:'host-fixture'})
       handle.components.invalidate()
       assert((await skills.list({cwd:dir})).some(s=>s.name==='soul-build-check'))
-      const invoke = (name,args) => tools.execute({callId:'direct-'+name,name,arguments:args,agent:parent.agent,signal:new AbortController().signal})
+      const invoke = (name,args) => host.invokeTool(tools, {callId:'direct-'+name,name,args,agent:parent.agent,signal:new AbortController().signal})
       const loaded = await invoke('skill',{name:'soul-build-check'})
       assert.equal(loaded.isError,false,JSON.stringify(loaded))
       assert(loaded.content.some(c=>c.text?.includes('C6_SKILL_SENTINEL')))

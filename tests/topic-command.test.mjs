@@ -53,9 +53,9 @@ test('opt-in topic tool and command route to current source-backed child evidenc
   assert.match(opened.text, /原始决定/)
 })
 
-test('topic tool is absent unless explicitly enabled', async t => {
+test('topic tool is absent in legacy mode unless explicitly enabled', async t => {
   const { ctx, tools } = fakeContext()
-  const handle = apply(ctx, { profile: 'topics-off', database: ':memory:' })
+  const handle = apply(ctx, { mode: 'legacy', profile: 'topics-off', database: ':memory:' })
   t.after(() => handle.stop())
   assert.equal(tools.some(item => item.name === 'soul_topic'), false)
 })

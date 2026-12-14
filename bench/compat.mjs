@@ -149,8 +149,8 @@ out.push('\n## 7. recall() —— 未传 dynamicsView\n')
   const b = mk(currentStore.Store)
   const ra = pristineMemory.recall(a, 'p', '双时态')
   const rb = currentMemory.recall(b, 'p', '双时态')
-  // 2.1 adds `next` (temporal successors); everything 2.0 returned must be unchanged.
-  delete rb.next
+  // 2.1 added `next` (temporal successors). Only drop it when the older tree predates it.
+  if (!('next' in ra)) delete rb.next
   check('recall 默认路径', JSON.stringify(ra) === JSON.stringify(rb),
     JSON.stringify(ra) === JSON.stringify(rb) ? '' : `\n  旧: ${JSON.stringify(ra)}\n  新: ${JSON.stringify(rb)}`)
   a.close(); b.close()

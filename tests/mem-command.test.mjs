@@ -35,6 +35,7 @@ function harness(extra = {}) {
   // `/mem` and `/evolve` register together behind the same switch, so the harness has to enable
   // the plugin the way a real bundle does.
   const handle = apply(ctx, {
+    mode: 'legacy',
     profile: 'test', database: join(dir, 'evolve.sqlite'),
     enabled: true, provider: 'p', model: 'm', ...extra,
   })

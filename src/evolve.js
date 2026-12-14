@@ -12,15 +12,75 @@ import { validationSettings, normalizeChecks, classifyPair, holdoutCases, holdou
 /** A probe arm cannot produce a useful paired result in fewer steps than this. */
 const MIN_PROBE_STEPS = 2
 
+/** Default per-episode call allowance and holdout per-arm step floor (v3.0). */
+export const DEFAULT_EPISODE_CALLS = 80
+export const DEFAULT_MIN_PROBE_STEPS = 8
+
+/**
+ * Scale episode call budget when holdout pairs are configured so holdouts never starve
+ * probe steps below the configured floor or below the main-trial step budget.
+ */
+export function effectiveEpisodeCalls(budget = {}, { trials = 2, holdouts = 0, minProbeSteps = DEFAULT_MIN_PROBE_STEPS } = {}) {
+  const baseCalls = Number.isFinite(budget?.episodeCalls) ? budget.episodeCalls : DEFAULT_EPISODE_CALLS
+  if (!holdouts || holdouts <= 0) return baseCalls
+  const mainPerArm = Math.floor((baseCalls - EDITOR_STEPS) / Math.max(1, trials * 2))
+  const perArmTarget = Math.max(minProbeSteps, Math.min(budget?.probeSteps ?? minProbeSteps, mainPerArm))
+  return baseCalls + holdouts * 2 * perArmTarget
+}
+
 /**
  * Divide the episode call budget across the editor and every probe arm before spending.
  * `probeSteps` is a ceiling, not a promise: with four arms and a 60-call episode, a 40-step
  * arm would starve the later arms and fail the episode after the earlier ones were paid for.
  * Reserving the editor's worst case and splitting the remainder keeps every arm comparable.
  */
-export function probeStepBudget(budget, trials) {
-  const perArm = Math.floor((budget.episodeCalls - EDITOR_STEPS) / (trials * 2))
-  return Math.max(0, Math.min(budget.probeSteps, perArm))
+export function probeStepBudget(budget, trials, { holdouts = 0, minProbeSteps = DEFAULT_MIN_PROBE_STEPS } = {}) {
+  const totalPairs = holdouts > 0 ? trials + holdouts : trials
+  const calls = holdouts > 0
+    ? effectiveEpisodeCalls(budget, { trials, holdouts, minProbeSteps })
+    : (Number.isFinite(budget?.episodeCalls) ? budget.episodeCalls : DEFAULT_EPISODE_CALLS)
+  const perArm = Math.floor((calls - EDITOR_STEPS) / Math.max(1, totalPairs * 2))
+  return Math.max(0, Math.min(budget?.probeSteps ?? perArm, perArm))
+}
+
+/**
+ * Reopen a retired lesson explicitly (manual `/soul evolve reopen <id>`) or when fresh
+ * evidence arrives on a new distinct `taskKey` or `commit`.
+ * Uses `store.reopenRetiredLesson` when provided by Store, otherwise executes directly
+ * against SQLite so it remains 100% compatible with v2.3.0 Store instances.
+ */
+export function reopenRetiredLesson(store, lessonId, { scope = null, reason = 'manual_reopen', actor = 'user', taskKey = null, commit = null, force = false } = {}) {
+  if (!store || !lessonId) return { ok: false, reason: 'invalid_lesson' }
+  if (typeof store.reopenRetiredLesson === 'function') {
+    return store.reopenRetiredLesson(lessonId, { scope, reason, actor, taskKey, commit, force })
+  }
+  const row = store.lesson(lessonId)
+  if (!row || (scope && row.scope !== scope)) return { ok: false, reason: 'lesson_not_found' }
+  if (row.state !== 'retired') return { ok: false, reason: 'lesson_not_retired', state: row.state }
+  const explicit = force || (!taskKey && !commit)
+  if (!explicit) {
+    if (taskKey) {
+      if (taskKey === row.task_key) return { ok: false, reason: 'same_task_key' }
+      const marker = `reopen-task:${row.scope}:${row.id}:${hash(taskKey)}`
+      if (store.readMeta(marker)) return { ok: false, reason: 'already_reopened_for_task' }
+    }
+    if (commit) {
+      const marker = `reopen-commit:${row.scope}:${row.id}:${commit}`
+      if (store.readMeta(marker)) return { ok: false, reason: 'already_reopened_for_commit' }
+    }
+  }
+  const nextContradictions = explicit ? 0 : 1
+  return store.tx(() => {
+    store.db.prepare("UPDATE lesson SET state='observed', contradictions=?, rev=NULL, seen=? WHERE id=? AND state='retired'")
+      .run(nextContradictions, Date.now(), row.id)
+    if (!explicit && taskKey) store.writeMeta(`reopen-task:${row.scope}:${row.id}:${hash(taskKey)}`, '1')
+    if (!explicit && commit) store.writeMeta(`reopen-commit:${row.scope}:${row.id}:${commit}`, '1')
+    store.log({
+      scope: row.scope, rev: null, action: 'lesson_reopened', actor,
+      detail: { lesson: row.id, reason, taskKey, commit, explicit },
+    })
+    return { ok: true, lesson: store.lesson(row.id) }
+  })
 }
 
 /**
@@ -117,11 +177,20 @@ export class Evolve {
     const gate = this.budget.canStart(scope)
     if (!gate.ok) return { started: false, reason: gate.reason }
 
-    const pairCount = this.validation.trials + input.holdouts.length
-    const steps = probeStepBudget(this.config.budget, pairCount)
-    if (steps < MIN_PROBE_STEPS) {
-      return { started: false, reason: 'budget_envelope', have: this.config.budget.episodeCalls,
-        need: 2 * pairCount * MIN_PROBE_STEPS + EDITOR_STEPS }
+    const holdoutCount = input.holdouts.length
+    const minSteps = holdoutCount > 0
+      ? Math.min(this.config.budget.probeSteps, this.config.evolution?.minProbeSteps ?? DEFAULT_MIN_PROBE_STEPS)
+      : MIN_PROBE_STEPS
+    const scaledCalls = effectiveEpisodeCalls(this.config.budget, {
+      trials: this.validation.trials, holdouts: holdoutCount, minProbeSteps: minSteps,
+    })
+    const steps = probeStepBudget(this.config.budget, this.validation.trials, {
+      holdouts: holdoutCount, minProbeSteps: minSteps,
+    })
+    const pairCount = this.validation.trials + holdoutCount
+    if (steps < minSteps) {
+      return { started: false, reason: 'budget_envelope', have: scaledCalls,
+        need: 2 * pairCount * minSteps + EDITOR_STEPS }
     }
 
     const current = this.current(scope)
@@ -140,7 +209,9 @@ export class Evolve {
     }
     if (this.store.openWatches(scope).length) return { started: false, reason: 'trial_pending', next: '/evolve verify 或 /evolve rollback' }
 
-    const diagnosis = input.diagnosis ?? diagnose(input.divergence)
+    const diagnosis = input.diagnosis ?? diagnose(input.divergence, {
+      store: this.store, scope, taskTerms: input.taskTerms ?? termSet(input.task ?? ''),
+    })
     if (this.execute.supportedTargets && !this.execute.supportedTargets.includes(diagnosis.target)) return { started: false, reason: 'component_not_connected', target: diagnosis.target }
     const episode = this.store.createEpisode({
       scope, taskKey: input.taskKey, trigger: input.trigger,
@@ -152,14 +223,17 @@ export class Evolve {
       detail: { episode, trigger: input.trigger, target: diagnosis.target, rule: diagnosis.rule,
         lesson: input.lesson?.id ?? null } })
 
-    this.running = this.run({ episode, input, current, diagnosis, steps, lesson: input.lesson ?? null })
+    this.running = this.run({ episode, input, current, diagnosis, steps, episodeCalls: scaledCalls, lesson: input.lesson ?? null })
       .finally(() => { this.running = null })
     return { started: true, episode, target: diagnosis.target, rule: diagnosis.rule, steps,
       lesson: input.lesson?.id ?? null }
   }
 
-  async run({ episode, input, current, diagnosis, steps = this.config.budget.probeSteps, lesson = null }) {
+  async run({ episode, input, current, diagnosis, steps = this.config.budget.probeSteps, episodeCalls = this.config.budget.episodeCalls, lesson = null }) {
     const { scope } = input
+    const episodeBudget = episodeCalls > this.config.budget.episodeCalls
+      ? new Budget(this.store, { ...this.config.budget, episodeCalls }, this.now)
+      : this.budget
     const controller = new AbortController()
     this.controller = controller
     const timer = setTimeout(() => controller.abort(fail('episode_timeout')), this.config.budget.episodeTimeoutMs)
@@ -187,7 +261,7 @@ export class Evolve {
       }
       const evidence = this.store.episode(episode, scope).evidence
       const editor = await edit({
-        generate: this.request(scope, episode, cost),
+        generate: this.request(scope, episode, cost, episodeBudget),
         signal: controller.signal,
         context: {
           task: input.task, target: diagnosis.target, why: diagnosis.why, hint: diagnosis.hint,
@@ -220,10 +294,10 @@ export class Evolve {
             timeoutMs: this.config.budget.armTimeoutMs, maxSteps: steps, parent: input.parent, checks: c.checks,
             reserve: payload => {
               controller.signal.throwIfAborted()
-              const ticket = this.budget.request(scope, episode, arm, payload)
+              const ticket = episodeBudget.request(scope, episode, arm, payload)
               if (!ticket.ok) throw fail(ticket.reason)
               cost.calls++; cost.inputBytes += ticket.size
-              return { settle: (outcome, usage) => this.budget.settle(ticket.callId, outcome, usage) }
+              return { settle: (outcome, usage) => episodeBudget.settle(ticket.callId, outcome, usage) }
             },
           })
           this.store.addEvidence(episode, `${c.role ? c.role + '-' : ''}${arm}-${trial + 1}`, JSON.stringify(execution))
@@ -296,7 +370,7 @@ export class Evolve {
       // `retired_revision` is also a rejection: the candidate is byte-identical to a tree
       // that was already rolled back, so re-proposing it is evidence against the lesson,
       // not a transient failure that deserves an unlimited retry budget.
-      if (['off_target', 'invalid_path', 'not_managed', 'escape', 'too_large', 'read_limit', 'retired_revision', 'candidate_failed_verification', 'rule_mismatch', 'invalid_rule_edit'].includes(reason)) {
+      if (['off_target', 'invalid_path', 'not_managed', 'escape', 'too_large', 'read_limit', 'retired_revision', 'candidate_failed_verification', 'rule_mismatch', 'invalid_rule_edit', 'bullet_not_found', 'bullet_exists', 'bullet_duplicate', 'invalid_bullet_edit', 'anchor_tampered'].includes(reason)) {
         state = 'rejected'
       } else if (reason === 'episode_timeout') {
         state = 'interrupted'
@@ -323,10 +397,10 @@ export class Evolve {
   }
 
   /** Bounded, budgeted model call. Every call is reserved before dispatch. */
-  request(scope, episode, cost) {
+  request(scope, episode, cost, budget = this.budget) {
     return async ({ phase, system, data, signal }) => {
       const payload = JSON.stringify({ system, data })
-      const reservation = this.budget.request(scope, episode, phase, payload)
+      const reservation = budget.request(scope, episode, phase, payload)
       if (!reservation.ok) throw fail(reservation.reason, `额度不足：${reservation.reason}`)
       cost.calls += 1
       cost.inputBytes += reservation.size
@@ -345,7 +419,7 @@ export class Evolve {
         throw fail(outcome, error?.message ?? '模型请求失败')
       } finally {
         clearTimeout(timer)
-        this.budget.settle(reservation.callId, outcome, usage)
+        budget.settle(reservation.callId, outcome, usage)
       }
     }
   }
@@ -420,23 +494,33 @@ export class Evolve {
     return lesson
   }
 
+  /** Explicitly reopen a retired lesson, or reopen on a new distinct taskKey/commit. */
+  reopenRetiredLesson(lessonId, opts = {}) {
+    return reopenRetiredLesson(this.store, lessonId, opts)
+  }
+
   /** A declared verifier passed on a real task: positive evidence for the same task family. */
-  recordVerified({ scope, taskKey, taskTerms = [], task = null, state = null, rev = null, checks = null }) {
+  recordVerified({ scope, taskKey, taskTerms = [], task = null, state = null, rev = null, checks = null, commit = null }) {
     if (!this.enabled() || !taskKey || !Array.isArray(checks) || !checks.length || !checks.every(c => c?.ok === true)) return null
     return this.store.tx(() => {
       const key = `verified-task:${scope}:${hash(taskKey)}`
-      if (!this.store.readMeta(key)) {
+      const commitKey = commit ? `verified-commit:${scope}:${commit}` : null
+      const freshTask = !this.store.readMeta(key)
+      const freshCommit = commitKey ? !this.store.readMeta(commitKey) : false
+      if (freshTask || freshCommit) {
         for (const problem of this.store.matchingLessons(scope, { taskKey, terms: taskTerms }, TRIGGER_KINDS)) {
-          if (problem.state !== 'retired' || problem.task_key === taskKey) continue
-          // One new, separately verified task buys at most one new attempt, not a reset of support.
+          if (problem.state !== 'retired') continue
+          if (problem.task_key === taskKey && !freshCommit) continue
+          // One new, separately verified task or commit buys at most one new attempt, not a reset of support.
           this.store.db.prepare("UPDATE lesson SET state='observed', contradictions=1 WHERE id=?").run(problem.id)
-          this.store.log({ scope, rev, action: 'lesson_new_evidence', actor: 'verify', detail: { lesson: problem.id } })
+          this.store.log({ scope, rev, action: 'lesson_new_evidence', actor: 'verify', detail: { lesson: problem.id, commit } })
         }
-        this.store.writeMeta(key, '1')
+        if (freshTask) this.store.writeMeta(key, '1')
+        if (freshCommit) this.store.writeMeta(commitKey, '1')
       }
       return this.store.recordLesson({
         scope, kind: 'verified_success', taskKey, terms: taskTerms, task,
-        summary: '真实任务验收通过', detail: { checks, rev },
+        summary: '真实任务验收通过', detail: { checks, rev, ...(commit ? { commit } : {}) },
         success: snapshot(state ?? {}), divergence: null, trajectory: null,
       })
     })

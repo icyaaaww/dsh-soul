@@ -1,10 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createRequire } from 'node:module'
-import { pathToFileURL } from 'node:url'
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { loadDshHost } from './dsh-host-helper.mjs'
 const entry = await import(process.env.DSH_SOUL_TEST_COMPACTION_ENTRY ?? new URL('../compaction.js', import.meta.url).href)
 
 /**
@@ -19,15 +18,11 @@ const manifest = process.env.DSH_TEST_PACKAGE
 const unsupported = manifest && JSON.parse(readFileSync(manifest, 'utf8')).version === '0.2.0-rc.2'
 
 test('real DSH: graph compaction condenses a live session without a model call', { skip: !manifest ? 'DSH_TEST_PACKAGE not set' : unsupported ? '0.2.0 is outside engines.dsh; rejection is tested in host.test.mjs' : false, timeout: 120000 }, async () => {
-  const req = createRequire(resolve(manifest))
-  const load = name => import(pathToFileURL(req.resolve('@deepseek-ai/' + name)).href)
-  const version = JSON.parse(readFileSync(manifest, 'utf8')).version
+  const host = await loadDshHost(manifest)
+  const { load, version } = host
 
-  const { Context, Service } = await load('cordis')
-  const { SessionStore } = await load('dsh-session')
-  const { SessionProjectionRegistry } = await load('dsh-session-projection')
+  const { Context } = await load('cordis')
   const { AgentRegistry } = await load('dsh-agent')
-  const { AgentLoop } = await load('dsh-agent-loop')
   const { SystemPrompt } = await load('dsh-system-prompt')
   const { LlmRuntime, LlmAdapter, createUserMessage } = await load('dsh-llm')
   const { TokenMeter } = await load('dsh-token-meter')
@@ -35,17 +30,18 @@ test('real DSH: graph compaction condenses a live session without a model call',
 
   const dir = mkdtempSync(join(tmpdir(), 'soul-compact-host-'))
   const ctx = new Context()
-  new PluginPackages(ctx, { resolution: await createRuntimeResolution({ installAnchor: resolve(manifest), home: dir }) })
-  new SessionStore(ctx)
-  new SessionProjectionRegistry(ctx)
-  new SystemPrompt(ctx, { includeHarnessIdentity: false, includeRuntimeContext: false })
-  new LlmRuntime(ctx)
-  new TokenMeter(ctx)
-  const agents = new AgentRegistry(ctx)
-  new AgentLoop(ctx, { agents: [], maxParallelToolCalls: { get: () => 1 } })
-  await new Promise(done => setImmediate(done))
+  await host.mount(ctx, PluginPackages, { resolution: await createRuntimeResolution({ installAnchor: resolve(manifest), home: dir }) })
+  await host.mountSessionCore(ctx)
+  await host.mount(ctx, SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false })
+  if (host.isV030) await host.mountTools(ctx)
+  await host.mount(ctx, LlmRuntime)
+  await host.mount(ctx, TokenMeter)
+  await host.mount(ctx, AgentRegistry)
+  const agents = ctx.get('agents')
+  await host.mountAgentLoop(ctx, { maxParallelToolCalls: 1 })
+  await host.settle()
 
-  const llm = ctx.llm
+  const llm = ctx.get('llm')
   const requests = []
   class LocalAdapter extends LlmAdapter {
     async *stream(options) {

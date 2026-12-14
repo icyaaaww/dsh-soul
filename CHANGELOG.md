@@ -1,3 +1,40 @@
+## [3.0.0] - 2026-12-14 — 零 KV-Cache 失效、自愈图记忆与演化 2.0
+
+### 架构与零配置默认体验
+- 新增开箱即用 `mode` 预设（`auto` 默认 / `lite` / `evolve` / `legacy`），默认启用所有经验证的零 LLM v3.0 能力，同时完整保留 v2.x `memory.*` / `evolution.*` 显式覆写与多 profile 隔离。
+- 原生适配 DSH `>=0.2.1-rc.2 <0.4.0-0`（兼容 `0.3.0-rc.2` 的 `systemPrompt.section`、`sessionProjections`、`isConcurrencySafe`、`host: 'independent'`，并保持 `0.2.1-rc.2`–`0.2.1-rc.5` 完整兼容）。
+- 主插件直接挂接 DSH 预压缩事件并通过 Cordis `dshSoulBridge` (`{ store, flush }`) 与 `dsh-soul/compaction` 共享连接；压缩后端独立挂载时自动以 `readOnly: true` 按路径打开 SQLite，避免并发迁移竞态。
+
+### KV-Cache 冻结前缀与渐进式披露（L0 → L1 → L2）
+- 固化静态提示段顺序（`C1:900`、`C2:910`、`C4:920`、`C3:930`、`dsh-soul:l0:935`、`dsh-soul:collaboration:938`），每会话仅构建一次冻结 L0 记忆包（`550` 中英公平 token，`estTokens()` 消除中文 UTF-8 3× 字节惩罚）；30 轮 System Prefix KV-Cache 稳定率达 **100%**（对比 v2.3 `dynamics` 的 0%）。
+- `soul_recall` 默认输出紧凑 L1 Markdown 卡片，Token 体积较原始 JSON 降低 **79.1%**（支持 `depth: 'l2'` 与 `format: 'json'`）；单轮检索预算提升至 `6` 单位（`soul_topic` 列表 `0.5`）。
+- 修复 v2.3 既有真实端适配缺口：`src/skeleton.js` 完整支持 JSON 字符串工具参数、扩展写入工具集、`apply_patch` 文件头解析与 `callId` 配对。
+
+### 中英混合检索、有向多视图 PPR 与双时态信念修正
+- 新增代码标识符拆分（camelCase/snake_case/kebab-case）与中文领域名词短语提取；上下文增强 `node_fts`（BM25 权重 `3.0/1.5/1.0`）配合 Top-24 IDF 查询词，不再截断长中文问句。
+- 实现按 `graphEpoch` 缓存的 4 视图有向 PPR（`entity` / `causal` / `temporal` / `semantic`）+ `<0.5 ms` 查询路由器 + RRF (`k=60`) 融合，并预留严格仅限工具触发的 `node_vec` 浮点余弦扩展；60 题 EN/ZH/代码/多跳零嵌入双语基准 Recall@5 达 **100% (60/60)**、MRR **0.856**，5,000 节点 p95 延迟 **11.41 ms**。
+- 引入纯 `node:fs` 的 Git 目录与 worktree 作用域解析（零子进程，主检出哈希与 v2.3.0 逐字节一致）、3 层分支隔离、领域等价槽位与中英键值取代、回合结束异步文件过时核验（`[needs-verify]`）及防复学墓碑（`tombstone`）。
+- 引入 `span_ref` 去重引用表，修复跨会话相同内容的 `spanAt` 溯源偏移并优先当前会话。
+
+### MemRL 自愈、FadeMem 衰减与分脑 Auto-Dream
+- 新增类型守卫的 `turn/end` 免费 DSH 奖励归因（测试转过/验证 `+1.0`、实体匹配干净回合 `+0.35`、工具重试循环仅惩罚流程/策略规则 `-0.30`，绝不误伤事实类决策与约束）。
+- 融合 FadeMem 拉伸指数衰减与 MemRL 复合重排及自愈软退役：工作集清理 **-54.0%**，事实节点误降级为 **0**。
+- 新增空闲触发、SQLite 租约保护的分脑 `Auto-Dream`（`src/dream.js`）：阶段 1 全程 0 LLM（感官预过滤、重复合并、图式化、FadeMem/MemRL GC、40 节点过时巡检、0-LLM `C6` 技能挖掘与镜像同步），阶段 2 可选限额侧路 LLM 反思。
+
+### 演化 2.0（Evolution 2.0）
+- 升级 `C1–C5` 为 ACE 原子条目增量（`ADD_BULLET` / `PATCH_BULLET` / `DEPRECATE_BULLET`），拒绝整段重写漂移；新增 `/soul evolve reopen`。
+- 重构 `C8` 沙箱为常驻 `--permission` 热池（`src/component-worker.js`），支持堆内存/次数回收与单 Hook 崩溃隔离，Windows 上 4× C8 Hook 热态 IPC p95 降至 **1.83 ms**（较 v2.3 提速约 **~500×**）。
+- 新增非破坏性 Tracked-Only 脏工作区快照验证；`C6` 技能在 `mode: auto` 下即可脱离 `llm.stream` 独立提供。
+
+### 人本透明盒 DX 与遥测
+- 新增统一 `/soul` 控制面（`status` / `why` / `add` / `edit` / `pin` / `unpin` / `forget` / `restore` / `promote` / `recall` / `dream` / `sync` / `init --repo` / `export-agents` / `doctor` / `evolve`），并保持 `/mem`、`/evolve` 完整向后兼容。
+- 新增外部优先双向人工优先 `MEMORY.md` 镜像（默认存于 `DSH_HOME/dsh-soul/<profile>/repos/<repoScope>/MEMORY.md`，零仓库污染），支持 `AGENTS.md`/`CLAUDE.md` 只读去重、`/soul export-agents` 晋升与中英双语协作偏好。
+- 新增 `dshSoulTelemetry` Cordis 服务（`version: 1`）、非 LLM 可见 `soul/status` 事件及有界 `errorRing` 诊断。
+
+### 数据库迁移与验证
+- **Schema v9 → v10 原子无损迁移**：自动回填 `span_ref`、扩展双时态/Git/效用列、建立 `tombstone` / `node_vec` / `node_fts` 并清理旧 `node_terms_fts`；`agent/pre-step` p95 达 **0.11 ms**（0 同步 SQLite 写入）。
+- **验证覆盖**：真实 `@deepseek-ai/dsh@0.3.0-rc.2` 全套 **328/328** 通过；`0.2.1-rc.5` 真实宿主测试 **3/3** 通过；`bench/compat.mjs` 对 v2.3.0 保持 **15/15** 逐字节兼容。
+
 ## 2.3.0 — 可回溯主题与保守遗忘（2026-11-24）
 
 - 新增可选的确定性主题目录：父级只路由到可展开的原子记忆与来源，不替代历史证据。

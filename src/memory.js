@@ -1,10 +1,11 @@
 import { readFileSync, statSync } from 'node:fs'
-import { resolve, sep } from 'node:path'
-import { bounded, oneLine, hash, terms as termSet, entities as entitySet, isInstance, NODE_TERMS } from './util.js'
-import { rankedCandidates } from './graph-search.js'
+import { readFile, stat } from 'node:fs/promises'
+import { relative, resolve, sep } from 'node:path'
+import { bounded, estTokens, oneLine, hash, similarity, terms as termSet, entities as entitySet, isInstance, NODE_TERMS } from './util.js'
+import { rankedRecall } from './graph-search.js'
 import { cueCandidates } from './recall-cues.js'
 import { extract, normalize, project } from './skeleton.js'
-import { memoryView, propagate, render } from './graph-memory.js'
+import { memoryView, propagate, render, fadeAvailability, updateQ, routeQueryWeights, patchCoactivation } from './graph-memory.js'
 import { promoteUncovered } from './consolidation.js'
 
 /**
@@ -23,9 +24,7 @@ export class MemoryBuffer {
 
   /**
    * Buffer one event. Its `seq` is the host's event seq when known — the one coordinate that
-   * node anchors, the span index and `soul_expand` share — and -1 otherwise. A buffer-local
-   * counter used to stand in for it; it restarted every turn, so every turn's nodes claimed
-   * seq 0, 1, 2… and anything keyed by seq (promotion, compaction weighting, anchors) collided.
+   * node anchors, the span index and `soul_expand` share — and -1 otherwise.
    */
   push(sessionId, event) {
     if (!sessionId || !event) return
@@ -58,15 +57,36 @@ export class MemoryBuffer {
 
 const currentTurn = (store, scope) => Number(store.readMeta(`turns:${scope}`) ?? 0)
 
+/** Build deterministic contextual metadata header for `node_fts` (`[kind:... branch:... files:...]`). */
+export function buildNodeContextText(node) {
+  const parts = []
+  if (node?.kind) parts.push(`kind:${node.kind}`)
+  const branch = typeof node?.branch === 'string' && node.branch.trim() ? node.branch.trim() : '*'
+  parts.push(`branch:${branch}`)
+  const files = new Set()
+  if (node?.anchor && String(node.anchor).startsWith('file:')) files.add(String(node.anchor).slice(5))
+  for (const e of entitySet(node?.claim ?? '')) if (e.includes('/')) files.add(e)
+  if (files.size) parts.push(`files:${[...files].slice(0, 4).join(',')}`)
+  if (node?.paths_glob) parts.push(`glob:${node.paths_glob}`)
+  return `[${parts.join(' ')}]`
+}
+
 /**
  * Compile one turn's events into the graph. Free: no model call, no prompt bytes.
  * `hashOf(path)` lets artifact nodes remember the content they were written with, which is
  * what later makes "this evidence is stale" decidable instead of a guess.
  */
-export function capture(store, scope, events, { hashOf = null, session = null, turn = currentTurn(store, scope), temporal = true } = {}) {
+export function capture(
+  store,
+  scope,
+  events,
+  { hashOf = null, session = null, turn = currentTurn(store, scope), temporal = true, branch = '*', gitSha = null, pathsGlob = null } = {},
+) {
   const blocks = normalize(events)
   if (!blocks.length) return { nodes: 0, edges: 0, superseded: 0 }
   const extracted = extract(blocks, { scope, hashOf, session })
+  const currentBranch = typeof branch === 'string' && branch.trim() ? branch.trim() : '*'
+
   // Repeated human instructions reinforce one live node. Retired/invalidated nodes must
   // retain their history, and artifact identities remain temporal.
   const live = store.db.prepare("SELECT id, claim FROM node WHERE scope=? AND kind='constraint' AND state='active' AND valid_to IS NULL").all(scope)
@@ -75,17 +95,40 @@ export function capture(store, scope, events, { hashOf = null, session = null, t
   // instruction, it reinforces that node instead of pinning a second copy.
   const corrections = store.db.prepare("SELECT id, claim FROM node WHERE scope=? AND source='correction' AND state='active' AND valid_to IS NULL").all(scope)
   const unique = new Map()
+  const skippedIds = new Set()
+  const canCheckTombstone = typeof store.matchesTombstone === 'function'
+
   for (const node of extracted.nodes) {
+    // Anti-relearning tombstone write-gate: skip capturing any claim matching an explicit tombstone.
+    if (canCheckTombstone && store.matchesTombstone(scope, node.claim)) {
+      skippedIds.add(node.id)
+      continue
+    }
     if (node.kind === 'constraint') {
       node.id = byClaim.get(node.claim) ?? corrections.find(row => row.claim.endsWith(`：${node.claim}`) || row.claim.includes(`：${node.claim}`))?.id ?? node.id
       byClaim.set(node.claim, node.id)
     }
     node.turn = turn
+    // 3-layer branch policy: human constraints/corrections default to repo-wide `*`;
+    // artifacts & progress default to the current branch.
+    if (!node.branch) {
+      node.branch = (node.kind === 'constraint' || node.source === 'correction') ? '*' : currentBranch
+    }
+    if (gitSha && !node.git_sha) node.git_sha = gitSha
+    if (pathsGlob && !node.paths_glob) node.paths_glob = pathsGlob
+    node.context_text = buildNodeContextText(node)
     unique.set(node.id, node)
   }
+
   const nodes = [...unique.values()]
-  const edges = extracted.edges
-  if (!nodes.length) return { nodes: 0, edges: 0, superseded: 0 }
+  const edges = extracted.edges.filter(e => !skippedIds.has(e.src) && !skippedIds.has(e.dst))
+  if (!nodes.length) {
+    const emptyRes = { nodes: 0, edges: 0, superseded: 0 }
+    Object.defineProperty(emptyRes, 'ids', { value: [], enumerable: false })
+    Object.defineProperty(emptyRes, 'tombstoned', { value: skippedIds.size, enumerable: false })
+    return emptyRes
+  }
+
   noveltySalience(store, scope, nodes)
   // Close the validity interval of whatever these claims replace *before* writing, so the old
   // row is already out of the card by the time the new one is projected in the same turn.
@@ -98,13 +141,13 @@ export function capture(store, scope, events, { hashOf = null, session = null, t
   const result = { nodes: nodes.length, edges: edges.length + related, superseded: edges.filter(e => e.rel === 'supersedes').length }
   // Not part of the reported shape: the ids are for the caller that wires the turn.
   Object.defineProperty(result, 'ids', { value: nodes.map(node => node.id), enumerable: false })
+  Object.defineProperty(result, 'tombstoned', { value: skippedIds.size, enumerable: false })
   return result
 }
 
 /**
  * Novelty at encoding: a progress line or decision that introduces entities the graph has
- * never seen is more surprising, and is encoded more strongly. The prediction-error idea of
- * EM-LLM and Nemori, reduced to what can be computed without a model: "is this new here?"
+ * never seen is more surprising, and is encoded more strongly.
  */
 function noveltySalience(store, scope, nodes) {
   const known = new Set(store.db.prepare('SELECT DISTINCT entity FROM mention WHERE scope=?').all(scope).map(row => row.entity))
@@ -119,45 +162,140 @@ function noveltySalience(store, scope, nodes) {
 }
 
 /**
- * Words that make a sentence an instruction or a replacement, not what it is about. They are
- * shared by any two instructions, so counting them as overlap made "决定把日志格式改成 JSON 行，
- * 因为…" supersede "决定把连接池上限改成 32，因为…" — two unrelated decisions, one silently hidden.
+ * Words that make a sentence an instruction or a replacement, not what it is about.
  */
 const MARKERS = /(?:改成|改用|换成|换用|不再|不用|改掉|改为|作废|废弃|取代|替换为|替换|而不是|不要|不能|禁止|必须|只能|只准|不许|务必|记得|决定|因为|所以|因此|以后|今后|一律|instead of|instead|switch(?:ed)? to|no longer|replace[ds]?|don't|do not|never|must|only|always|because)/gi
 const contentTerms = text => termSet(String(text ?? '').replace(MARKERS, ' '), NODE_TERMS).filter(term => term.length >= 2)
 
 /**
- * A claim that replaces an older claim about the same object.
- *
- * This is the two-timeline half of the graph (Zep / Graphiti's invalidation): a fact is not
- * deleted when it stops being true, it gets a `valid_to`. The failure it fixes is concrete —
- * "必须用 npm" then "改用 pnpm" must not leave two contradictory pinned instructions.
- *
- * Conservative on purpose, because a false supersession hides a live constraint, which is worse
- * than showing a stale one. Supersession requires the replacement wording AND the same object:
- *   - a shared instance entity (a path, a version, `mod3`) — yes;
- *   - instance entities on both sides that do not overlap (`mod0` vs `mod1`) — no, whatever else
- *     the sentences share;
- *   - otherwise, at least two shared rare *content* terms, with the instruction vocabulary
- *     removed first.
+ * Domain equivalence classes: mutually exclusive developer-tool slots so
+ * `"必须用 npm"` -> `"改用 pnpm"` supersedes deterministically without LLM calls.
  */
+export const DOMAIN_EQUIVALENCE_CLASSES = Object.freeze({
+  pkg_manager: Object.freeze(['npm', 'pnpm', 'yarn', 'bun']),
+  test_runner: Object.freeze(['jest', 'vitest', 'mocha', 'node:test', 'pytest']),
+  bundler: Object.freeze(['webpack', 'vite', 'esbuild', 'rspack', 'rollup']),
+  orm: Object.freeze(['prisma', 'drizzle', 'typeorm', 'sequelize']),
+  linter: Object.freeze(['eslint', 'biome', 'oxlint']),
+  db: Object.freeze(['sqlite', 'postgres', 'postgresql', 'mysql', 'mongodb', 'redis']),
+})
+
+const DOMAIN_CLASS_MEMBERS = new Set(Object.values(DOMAIN_EQUIVALENCE_CLASSES).flat())
+const DOMAIN_CLASS_PATTERNS = Object.entries(DOMAIN_EQUIVALENCE_CLASSES).map(([slot, members]) => [
+  slot,
+  members.map(m => [m, new RegExp(`(?<![A-Za-z0-9_:-])${m.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_:-])`, 'i')]),
+])
+
+function domainSlotsOf(text) {
+  const s = String(text ?? '')
+  const found = new Map()
+  for (const [slot, patterns] of DOMAIN_CLASS_PATTERNS) {
+    for (const [member, re] of patterns) {
+      if (re.test(s)) {
+        const canonical = member === 'postgresql' ? 'postgres' : member
+        let set = found.get(slot)
+        if (!set) found.set(slot, set = new Set())
+        set.add(canonical)
+      }
+    }
+  }
+  return found
+}
+
+const KV_SUBJECT_PREFIX = /^(?:纠正(?:（[^）]*）)?[：:]\s*|约束[：:]\s*|注意[：:]\s*|(?:decided|decision|note|config)\s*[:：]\s*|决定(?:[：:]|把|将)?|以后|今后|目前|当前|现在|必须|只能|默认|把|将|请把|请将)\s*/i
+const KV_SUBJECT_STOP = new Set(['这', '那', '它', '其', '此', '这里', '那里', '我们', '你们', '他们', 'it', 'this', 'that', 'we', 'they', 'here', 'value', 'result'])
+const KV_SLOT_RE = /^(.{2,60}?)\s*(?:现在是|如今是|调整为|更新为|变更为|改为|设为|定为|改成|变成|(?<![A-Za-z0-9_])is\s+now(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])set\s+to(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])changed\s+to(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])is(?![A-Za-z0-9_])|为|=)\s*([^\s。，,;；!！？?]+(?:\s+[A-Za-z0-9._/-]+)?)/i
+
+/**
+ * Extract a declarative key-value slot (`<subject> (is|set to|现在是|改为|设为|为|=) <val>`).
+ * Enables `"连接池上限现在是 64"` to supersede `"连接池上限为 32"` without replacement keywords.
+ */
+export function extractKvSlot(text) {
+  const raw = oneLine(String(text ?? '')).trim()
+  if (!raw) return null
+  // Take first clause so reason clauses ("因为...") don't pollute subject/value.
+  const clause = raw.split(/[，,;；。]/)[0].trim()
+  const match = KV_SLOT_RE.exec(clause)
+  if (!match) return null
+  let subject = match[1].trim()
+  // Strip leading instruction prefixes repeatedly (e.g. "以后 必须 把 连接池上限").
+  for (let i = 0; i < 3; i++) {
+    const next = subject.replace(KV_SUBJECT_PREFIX, '').trim()
+    if (next === subject) break
+    subject = next
+  }
+  subject = subject.replace(/的$/, '').trim().toLowerCase()
+  const value = match[2].trim().replace(/[。，,;；!！？?]+$/, '').toLowerCase()
+  if (subject.length < 2 || !value || KV_SUBJECT_STOP.has(subject)) return null
+  // Avoid treating plain negative polarity verbs as a KV slot subject.
+  if (/(?:不要|不能|禁止|不许|don't|do not|never)/.test(subject)) return null
+  return { subject, value }
+}
+
 const REPLACES = /(?:改成|改用|换成|换用|改为|不再|不用|改掉|作废|废弃|取代|替换|而不是|替换为|instead|switch(?:ed)? to|no longer|replace)/i
 
+function nonClassInstances(claim) {
+  return entitySet(claim).filter(e => isInstance(e) && !DOMAIN_CLASS_MEMBERS.has(e))
+}
+
+function hasConflictingInstances(aClaim, bClaim) {
+  const ia = nonClassInstances(aClaim)
+  const ib = nonClassInstances(bClaim)
+  if (!ia.length || !ib.length) return false
+  const ibSet = new Set(ib)
+  return !ia.some(e => ibSet.has(e))
+}
+
+function hasSharedDomainSwap(aClaim, bClaim) {
+  const da = domainSlotsOf(aClaim)
+  const db = domainSlotsOf(bClaim)
+  if (!da.size || !db.size) return false
+  for (const [slot, valsA] of da) {
+    const valsB = db.get(slot)
+    if (!valsB) continue
+    // Same domain equivalence class with a different value (e.g. npm -> pnpm)
+    for (const v of valsA) if (!valsB.has(v)) return true
+  }
+  return false
+}
+
 export function sameObject(a, b, { rare = () => true } = {}) {
-  const ea = new Set(entitySet(a.claim))
-  const eb = new Set(entitySet(b.claim))
+  const claimA = String(a?.claim ?? '')
+  const claimB = String(b?.claim ?? '')
+  const ea = new Set(entitySet(claimA))
+  const eb = new Set(entitySet(claimB))
   const sharedEntities = [...ea].filter(entity => eb.has(entity))
-  if (sharedEntities.some(isInstance)) return true
-  const ia = [...ea].filter(isInstance)
-  const ib = [...eb].filter(isInstance)
-  if (ia.length && ib.length) return false
-  const ta = new Set(contentTerms(a.claim))
-  const shared = contentTerms(b.claim).filter(term => ta.has(term) && rare(term))
+  if (sharedEntities.some(e => isInstance(e) && !DOMAIN_CLASS_MEMBERS.has(e))) return true
+  if (hasConflictingInstances(claimA, claimB)) return false
+
+  // Innovation 3A: Domain equivalence classes (`npm` <-> `pnpm`, `jest` <-> `vitest`, etc.)
+  if (hasSharedDomainSwap(claimA, claimB)) return true
+
+  // Innovation 3B: Declarative KV slot matching (`连接池上限现在是 64` <-> `连接池上限为 32`)
+  const kvA = extractKvSlot(claimA)
+  const kvB = extractKvSlot(claimB)
+  if (kvA && kvB && kvA.subject === kvB.subject && kvA.value !== kvB.value) return true
+
+  const ta = new Set(contentTerms(claimA))
+  const shared = contentTerms(claimB).filter(term => ta.has(term) && rare(term))
   return shared.length >= 2
 }
 
+/**
+ * Cross-kind authority hierarchy:
+ * - Human `correction` / `constraint` can supersede `constraint`, `decision`, and `progress`.
+ * - Assistant `decision` can supersede `decision`.
+ * - Assistant `progress` NEVER supersedes human `constraint` or `decision`.
+ */
+function canSupersedeKind(newer, older) {
+  const newerIsHumanRule = newer.kind === 'constraint' || newer.source === 'correction'
+  if (newerIsHumanRule) return older.kind === 'constraint' || older.kind === 'decision' || older.kind === 'progress'
+  if (newer.kind === 'decision') return older.kind === 'decision'
+  return false
+}
+
 export function supersedeConflicts(store, scope, nodes, { now = Date.now() } = {}) {
-  const candidates = nodes.filter(node => !node.pin || node.kind === 'constraint')
+  const candidates = nodes.filter(node => !node.pin || node.kind === 'constraint' || node.source === 'correction')
   if (!candidates.length) return []
   const existing = store.activeNodes(scope)
   if (!existing.length) return []
@@ -170,22 +308,34 @@ export function supersedeConflicts(store, scope, nodes, { now = Date.now() } = {
   const edges = []
   const closed = new Map()
   for (const node of candidates) {
-    if (!REPLACES.test(String(node.claim ?? ''))) continue
+    const claim = String(node.claim ?? '')
+    const hasReplaceWording = REPLACES.test(claim)
+    const kvNode = extractKvSlot(claim)
+    if (!hasReplaceWording && !kvNode) continue
+
     for (const other of existing) {
-      // Same kind only: a decision never invalidates a constraint, and a progress line never
-      // invalidates anything — it is a note about what happened, not a statement of policy.
-      if (other.id === node.id || other.kind !== node.kind) continue
-      if (other.kind !== 'constraint' && other.kind !== 'decision') continue
+      if (other.id === node.id) continue
+      if (!canSupersedeKind(node, other)) continue
       if (closed.has(other.id) || other.valid_to !== null) continue
-      if (!sameObject(node, other, { rare })) continue
+
+      let matched = false
+      if (hasReplaceWording && sameObject(node, other, { rare })) {
+        matched = true
+      } else if (kvNode && !hasConflictingInstances(claim, other.claim)) {
+        const kvOther = extractKvSlot(other.claim)
+        if (kvOther && kvNode.subject === kvOther.subject && kvNode.value !== kvOther.value) {
+          matched = true
+        }
+      }
+      if (!matched) continue
+
       closed.set(other.id, node.id)
       edges.push({ src: node.id, dst: other.id, rel: 'supersedes', w: 1 })
     }
   }
-  // Validity is closed after the edge list is complete: one write, one transaction. Each one is
-  // logged, because a supersession changes what the model sees and must be explainable later.
+  // Validity is closed after the edge list is complete: one write, one transaction.
   for (const [old, by] of closed) {
-    store.supersede(old, now)
+    store.supersede(old, now, by)
     store.log({ scope, action: 'memory_supersede', actor: 'capture', detail: { node: old, by } })
   }
   return edges
@@ -200,7 +350,7 @@ function supersedeArtifacts(store, scope, nodes, { now = Date.now() } = {}) {
   const find = store.db.prepare("SELECT id FROM node WHERE scope=? AND kind='artifact' AND anchor=? AND id!=? AND state='active' AND valid_to IS NULL")
   for (const [anchor, id] of anchors) {
     for (const row of find.all(scope, anchor, id)) {
-      store.supersede(row.id, now)
+      store.supersede(row.id, now, id)
       edges.push({ src: id, dst: row.id, rel: 'supersedes', w: 1 })
     }
   }
@@ -209,11 +359,6 @@ function supersedeArtifacts(store, scope, nodes, { now = Date.now() } = {}) {
 
 /**
  * Check recorded fingerprints against the files as they are now.
- *
- * An artifact line says "src/x.js was written"; if the file has since changed under someone
- * else's hand, that line is evidence about content that no longer exists. A rewrite through the
- * agent already superseded the old node; what is left changed outside the session, and is
- * marked stale — out of the card, still readable by recall.
  */
 export function verifyArtifacts(store, scope, hashOf, { limit = 40 } = {}) {
   if (typeof hashOf !== 'function') return []
@@ -229,29 +374,141 @@ export function verifyArtifacts(store, scope, hashOf, { limit = 40 } = {}) {
   return stale
 }
 
+/** In-RAM stat cache `(Store -> Map<absPath, { mtimeMs, size, hash }>)` for async touched-file checks. */
+const FILE_STAT_CACHE = new WeakMap()
+
+function getStatCache(store) {
+  let cache = FILE_STAT_CACHE.get(store)
+  if (!cache) { cache = new Map(); FILE_STAT_CACHE.set(store, cache) }
+  return cache
+}
+
+/**
+ * Async touched-file staleness verification (designed for `turn/end`, NEVER called on `agent/pre-step`).
+ *
+ * Checks mtime+size before SHA-256 ONLY for the 1–5 files actually touched in a turn:
+ * - Changed/deleted file on `artifact` -> `state = 'stale', valid_to = now`.
+ * - Changed/deleted file on `decision`/`constraint` -> `stale_check = 1`, `q_value *= 0.7` (renders `[needs-verify]`).
+ */
+export async function verifyTouchedFiles(store, scope, paths, root, { now = typeof store?.now === 'function' ? store.now() : Date.now() } = {}) {
+  const uniquePaths = [...new Set((paths ?? []).map(p => String(p ?? '').trim()).filter(Boolean))]
+  const result = { checked: 0, staleArtifacts: [], flaggedNodes: [], deletedFiles: [] }
+  if (!uniquePaths.length || !root) return result
+
+  const absRoot = resolve(root)
+  const statCache = getStatCache(store)
+  const fileStates = new Map() // normalizedRelPath -> { deleted, mtimeMs, size, hash }
+
+  for (const rawPath of uniquePaths) {
+    const full = resolve(absRoot, rawPath)
+    if (full !== absRoot && !full.startsWith(absRoot + sep)) continue
+    const normRel = relative(absRoot, full).replaceAll('\\', '/')
+    result.checked++
+
+    try {
+      const info = await stat(full)
+      if (!info.isFile() || info.size > 2 * 1024 * 1024) continue
+      const cached = statCache.get(full)
+      let digest = null
+      let contentChangedFromCache = true
+      if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+        digest = cached.hash
+        contentChangedFromCache = false
+      } else {
+        const buf = await readFile(full)
+        digest = hash(buf)
+        contentChangedFromCache = !cached || cached.hash !== digest
+        statCache.set(full, { mtimeMs: info.mtimeMs, size: info.size, hash: digest })
+      }
+      fileStates.set(normRel, { deleted: false, mtimeMs: info.mtimeMs, size: info.size, hash: digest, contentChangedFromCache })
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        statCache.delete(full)
+        result.deletedFiles.push(normRel)
+        fileStates.set(normRel, { deleted: true, mtimeMs: 0, size: 0, hash: null })
+      }
+    }
+  }
+
+  if (!fileStates.size) return result
+
+  // Find candidate active nodes referencing any touched path via anchor OR mention (zero N+1).
+  const candidateIds = new Set()
+  const anchors = [...fileStates.keys()].map(p => `file:${p}`)
+  const anchorSlots = anchors.map(() => '?').join(',')
+  for (const row of store.db.prepare(`SELECT id FROM node WHERE scope=? AND state='active' AND valid_to IS NULL AND anchor IN (${anchorSlots})`).all(scope, ...anchors)) {
+    candidateIds.add(row.id)
+  }
+  const pathEntities = [...fileStates.keys()].map(p => p.toLowerCase())
+  const entSlots = pathEntities.map(() => '?').join(',')
+  for (const row of store.db.prepare(`SELECT DISTINCT m.node AS id FROM mention m JOIN node n ON n.id=m.node
+    WHERE m.scope=? AND m.entity IN (${entSlots}) AND n.state='active' AND n.valid_to IS NULL`).all(scope, ...pathEntities)) {
+    candidateIds.add(row.id)
+  }
+
+  if (!candidateIds.size) return result
+
+  const nodes = store.nodesByIds([...candidateIds])
+  const relByLower = new Map([...fileStates.entries()].map(([k, v]) => [k.toLowerCase(), { path: k, ...v }]))
+
+  for (const node of nodes) {
+    // Identify matching touched file state for this node.
+    let matchedState = null
+    if (node.anchor && String(node.anchor).startsWith('file:')) {
+      const p = String(node.anchor).slice(5).replaceAll('\\', '/').toLowerCase()
+      matchedState = relByLower.get(p) ?? null
+    }
+    if (!matchedState) {
+      for (const e of entitySet(node.claim)) {
+        const hit = relByLower.get(e.toLowerCase())
+        if (hit) { matchedState = hit; break }
+      }
+    }
+    if (!matchedState) continue
+
+    const isChanged = matchedState.deleted
+      || (node.hash && matchedState.hash && node.hash !== matchedState.hash)
+      || (!node.hash && matchedState.contentChangedFromCache !== false)
+
+    if (!isChanged) continue
+
+    if (node.kind === 'artifact') {
+      store.markStale(node.id, matchedState.deleted ? 'file_deleted' : 'content_changed')
+      result.staleArtifacts.push(node.id)
+    } else if (node.kind === 'decision' || node.kind === 'constraint') {
+      const qOld = Number.isFinite(Number(node.q_value)) ? Number(node.q_value) : 0.5
+      const qNext = Math.max(0.05, Math.round(qOld * 0.7 * 10000) / 10000)
+      store.setNodeStaleCheck(node.id, 1)
+      store.updateNodeUtility(node.id, { q_value: qNext })
+      result.flaggedNodes.push(node.id)
+    }
+  }
+
+  return result
+}
+
 /**
  * A correction is the strongest memory signal a session produces.
- *
- * Extraction only turns a user message into a constraint when it matches a standing-instruction
- * pattern; "不对，是 pnpm" matches nothing. This writes the correction into the graph, pinned,
- * with `source: 'correction'` so a card line can be traced back to the sentence that caused it.
- *
- * Short on purpose: a correction line competes for the same 600 bytes as everything else, and a
- * 300-byte claim (the 2.0 bound) let two corrections fill the card.
  */
-export function recordCorrection(store, scope, { text, intent = '', seq = -1, session = null, turn = currentTurn(store, scope) } = {}, { now = Date.now() } = {}) {
+export function recordCorrection(
+  store,
+  scope,
+  { text, intent = '', seq = -1, session = null, turn = currentTurn(store, scope), branch = '*', gitSha = null } = {},
+  { now = Date.now() } = {},
+) {
   const statement = bounded(String(text ?? '').trim(), 160)
-  // A bare "不对" corrects nothing usable on its own: it says the last answer was wrong without
-  // saying what is right, and pinning it would put a contentless line on every future card.
   if (statement.length < 6) return null
   const before = bounded(String(intent ?? '').trim(), 48)
   const claim = before ? `纠正（针对「${before}」）：${statement}` : `纠正：${statement}`
+  const nodeBranch = typeof branch === 'string' && branch.trim() ? branch.trim() : '*'
   const node = {
-    id: hash([scope, "correction", statement].join("\u0000")).slice(0, 16),
+    id: hash([scope, 'correction', statement].join('\u0000')).slice(0, 16),
     kind: 'constraint', claim: bounded(claim, 240), seq, pin: 1, source: 'correction',
     session, turn, salience: 1, anchor: Number.isInteger(seq) && seq >= 0 ? `seq:${seq}` : null,
+    branch: nodeBranch, git_sha: gitSha ?? null,
   }
-  // A correction may also replace an earlier standing instruction ("不对，改用 pnpm").
+  node.context_text = buildNodeContextText(node)
+  // A correction may also replace an earlier standing instruction or decision ("不对，改用 pnpm").
   const edges = supersedeConflicts(store, scope, [node], { now })
   store.recordNodes(scope, { nodes: [node], edges })
   return node.id
@@ -259,40 +516,30 @@ export function recordCorrection(store, scope, { text, intent = '', seq = -1, se
 
 /**
  * Reconsolidation: retrieval re-opens a memory, and a correction right after it rewrites it.
- *
- * The nodes the previous turn used or wrote are the ones the correction can be about. Those that
- * share an instance entity or two content terms with it get a `contradicts` edge: they leave the
- * top of the card (the read path subtracts a penalty), and recall reports who contradicted them.
- * Pinned constraints are left to supersession, which needs the stronger evidence of replacement
- * wording — a correction must not silently disable a standing instruction.
  */
 export function reconsolidate(store, scope, correctionId, recentIds = []) {
   const correction = store.nodeRow(correctionId)
   if (!correction || !recentIds.length) return []
+  const uniqueIds = [...new Set(recentIds)].filter(id => id && id !== correctionId)
+  if (!uniqueIds.length) return []
+  const candidates = store.nodesByIds(uniqueIds)
+  const ec = new Set(entitySet(correction.claim))
+  const tc = new Set(contentTerms(correction.claim))
   const linked = []
-  for (const id of new Set(recentIds)) {
-    if (id === correctionId) continue
-    const node = store.nodeRow(id)
+  for (const node of candidates) {
     if (!node || node.pin || node.valid_to || node.state !== 'active') continue
-    // A correction overturns a judgement, not the fact that a file was written.
     if (node.kind !== 'decision' && node.kind !== 'progress') continue
-    const ec = new Set(entitySet(correction.claim))
     const sharedInstance = entitySet(node.claim).some(entity => ec.has(entity) && isInstance(entity))
-    const tc = new Set(contentTerms(correction.claim))
     const sharedTerms = contentTerms(node.claim).filter(term => tc.has(term)).length
     if (!sharedInstance && sharedTerms < 2) continue
-    store.link(scope, { src: correctionId, dst: id, rel: 'contradicts', mode: 'max', cap: 1, delta: 1 })
-    linked.push(id)
+    store.link(scope, { src: correctionId, dst: node.id, rel: 'contradicts', mode: 'max', cap: 1, delta: 1 })
+    linked.push(node.id)
   }
   return linked
 }
 
 /**
  * Connect new knowledge to old knowledge by shared rare content terms.
- *
- * The passive half of the graph: no judgement, just "these two talk about the same things".
- * Instruction vocabulary is removed first for the same reason as in supersession. Entities
- * connect nodes separately, through the mention index, at read time.
  */
 function linkSemantically(store, scope, nodes) {
   const existing = store.activeNodes(scope)
@@ -328,11 +575,6 @@ function linkSemantically(store, scope, nodes) {
 
 /**
  * Temporal structure: what this turn touched follows what the last turn touched.
- *
- * Directed `precedes` edges are the symbolic form of spike-timing-dependent plasticity — the
- * earlier memory strengthens its link *to* the later one, not the other way round — and of the
- * temporal contiguity that TCM/CMR models: things that happened close together are retrieved
- * together. It is what lets recall answer "and after that we usually…" (a failure, then its fix).
  */
 function linkTemporal(store, scope, createdIds, turn, { modulation = 1, cap = 6 } = {}) {
   const key = `turnset:${scope}`
@@ -346,7 +588,6 @@ function linkTemporal(store, scope, createdIds, turn, { modulation = 1, cap = 6 
       store.link(scope, { src, dst, rel: 'precedes', delta: Math.round(0.1 * modulation * 100) / 100, cap: 1 })
     }
   }
-  // Merge rather than overwrite inside one turn: capture and use-tracking both report into it.
   const ids = previous && previous.turn === turn ? [...new Set([...previous.ids, ...current])].slice(0, cap * 2) : current
   store.writeMeta(key, JSON.stringify({ turn, ids, prev: previous && previous.turn < turn ? previous.ids : (previous?.prev ?? []) }))
 }
@@ -360,13 +601,10 @@ export function recentlyTouched(store, scope) {
 }
 
 /**
- * Use, not exposure. A node is activated when something *needs* it: the user names its
- * identifier, a tool touches its path, the reply refers to it. Matching is by entity, never by
- * bigram — "src" or "文件" is in everything and would turn use-tracking into noise — and an
- * entity that too many nodes share activates none of them (the fan effect, again).
+ * Use, not exposure. Decoupled from `evidenceRecall` (P0-2): ALWAYS records activations
+ * so MemRL Q-values govern reinforcement instead of starving telemetry.
  */
 export function noteUse(store, scope, { text = '', paths = [], source = 'cue', turn = currentTurn(store, scope), max = 8 } = {}) {
-  if (store.evidenceRecall && (source === 'cue' || source === 'answer')) return []
   const wanted = [...new Set([...entitySet(text), ...paths.flatMap(path => entitySet(String(path ?? '')))])]
   if (!wanted.length) return []
   const rows = store.nodesMentioning(scope, wanted)
@@ -406,15 +644,15 @@ export function noteTurnUse(store, scope, events, { turn = currentTurn(store, sc
 }
 
 /**
- * Three-factor Hebbian learning over one turn: the nodes this turn used fire together, and the
- * outcome of the turn gates how much they wire. A clean turn reinforces; a recovery (errors, then
- * done) reinforces more and *captures* the synaptic tags — the nodes touched this turn and the
- * last gain salience (Frey & Morris' tagging and capture); a corrected turn reinforces nothing.
+ * Three-factor Hebbian learning over one turn (batched, zero N+1).
  */
 export function wireTurn(store, scope, { used = [], created = [], outcome = {}, turn = currentTurn(store, scope) } = {}) {
   const { corrections = 0, toolErrors = 0, complete = true } = outcome
   const modulation = corrections > 0 ? 0 : !complete ? 0.5 : toolErrors > 0 ? 1.5 : 1
-  const live = used.filter(id => { const node = store.nodeRow(id); return node && !node.valid_to && node.state === 'active' }).slice(0, 6)
+  const live = store.nodesByIds(used)
+    .filter(node => node && !node.valid_to && node.state === 'active')
+    .map(node => node.id)
+    .slice(0, 6)
   let wired = 0
   if (modulation > 0) {
     for (let i = 0; i < live.length; i++) for (let j = i + 1; j < live.length; j++) {
@@ -433,10 +671,107 @@ export function wireTurn(store, scope, { used = [], created = [], outcome = {}, 
   return { wired, modulation, captured }
 }
 
+const PROCEDURAL_KINDS = new Set(['procedural', 'strategy', 'rule'])
+
 /**
- * The drifting topic: c ← ρ·c + (1−ρ)·terms(turn). A temporal context vector in the TCM sense,
- * kept as the 48 heaviest terms. Used as a weak cue, so a terse follow-up ("继续") still lifts
- * what the last few turns were about.
+ * Kind-guarded Free DSH Reward Attribution (0 LLM calls, Innovation 4).
+ *
+ * Separates factual/architectural nodes (`decision`, `constraint`, `artifact`, `reference`) from
+ * procedural/strategy/compiled-rule nodes so unrelated compile/test typos never falsely blame
+ * and retire valid repository facts!
+ */
+export function attributeTurnReward(store, scope, telemetry = {}) {
+  const {
+    recalled = [],
+    used = [],
+    entities = [],
+    testTransition = null,
+    verifyPassed = false,
+    complete = true,
+    toolErrors = 0,
+    corrections = 0,
+    contradictedIds = [],
+    pinnedIds = [],
+    now = typeof store?.now === 'function' ? store.now() : Date.now(),
+    alpha = undefined,
+  } = telemetry ?? {}
+
+  const allIds = [...new Set([...recalled, ...used, ...contradictedIds, ...pinnedIds].filter(Boolean))]
+  if (!allIds.length) return { updates: [] }
+
+  const byId = new Map(store.nodesByIds(allIds).filter(n => n.scope === scope).map(n => [n.id, n]))
+  const updates = []
+  const touched = new Set()
+
+  const applyReward = (node, reward, reason, { pin = undefined } = {}) => {
+    if (!node || touched.has(node.id)) return
+    const oldQ = Number.isFinite(Number(node.q_value)) ? Number(node.q_value) : 0.5
+    const newQ = updateQ(oldQ, reward, alpha)
+    const fields = { q_value: newQ }
+    if (reward > 0) {
+      fields.helpfulDelta = 1
+      fields.last_helpful_at = now
+    } else if (reward < 0) {
+      fields.harmfulDelta = 1
+    }
+    if (pin !== undefined) fields.pin = pin
+    store.updateNodeUtility(node.id, fields)
+    touched.add(node.id)
+    updates.push({ id: node.id, kind: node.kind, reward, oldQ, newQ, reason })
+  }
+
+  // 1) Explicit user pin/confirm (+1.0 + pin=1)
+  for (const id of pinnedIds) {
+    const node = byId.get(id)
+    if (node) applyReward(node, 1.0, 'user_pin', { pin: 1 })
+  }
+
+  // 2) User correction contradicting recently recalled/used non-pinned nodes (-1.0)
+  if (corrections > 0 && contradictedIds.length) {
+    for (const id of contradictedIds) {
+      const node = byId.get(id)
+      if (!node || node.pin || node.state !== 'active') continue
+      applyReward(node, -1.0, 'user_correction')
+    }
+  }
+
+  // 3) Test fail->pass OR verify pass (+1.0) -> active turn `used` + `recalled` nodes
+  const recovered = testTransition === 'fail_to_pass' || verifyPassed === true
+  if (recovered) {
+    for (const id of [...new Set([...used, ...recalled])]) {
+      const node = byId.get(id)
+      if (!node || node.state !== 'active' || node.valid_to != null) continue
+      applyReward(node, 1.0, 'verify_pass')
+    }
+  } else if (complete && toolErrors === 0 && corrections === 0) {
+    // 4) Clean turn (+0.35) -> entity-matched `used` nodes
+    const turnEntities = new Set((entities ?? []).map(e => String(e).toLowerCase()).filter(Boolean))
+    for (const id of [...new Set(used)]) {
+      const node = byId.get(id)
+      if (!node || node.state !== 'active' || node.valid_to != null) continue
+      if (turnEntities.size) {
+        const nodeEntities = entitySet(node.claim).map(e => e.toLowerCase())
+        if (!nodeEntities.some(e => turnEntities.has(e))) continue
+      }
+      applyReward(node, 0.35, 'clean_turn')
+    }
+  } else if (toolErrors >= 2) {
+    // 5) Tool retry loop (-0.65) -> STRICTLY procedural / strategy / compiled-rule nodes!
+    // NEVER blame factual `decision`, `constraint`, `artifact`, or `reference` nodes.
+    for (const id of [...new Set([...recalled, ...used])]) {
+      const node = byId.get(id)
+      if (!node || node.pin || node.state !== 'active' || node.valid_to != null) continue
+      const isProcedural = PROCEDURAL_KINDS.has(node.kind) || node.source === 'compiled'
+      if (!isProcedural) continue
+      applyReward(node, -0.65, 'tool_retry_loop')
+    }
+  }
+
+  return { updates }
+}
+
+/**
+ * The drifting topic: c <- rho*c + (1-rho)*terms(turn).
  */
 export function driftContext(store, scope, text, { rho = 0.7, size = 48 } = {}) {
   const key = `drift:${scope}`
@@ -455,13 +790,7 @@ export function driftOf(store, scope) {
   try { return new Map(JSON.parse(store.readMeta(`drift:${scope}`) ?? '[]')) } catch { return new Map() }
 }
 
-/**
- * Record where a session left off.
- *
- * A cross-session index is useless without an entry point: the model has to know that a
- * previous session exists and what it was about before it thinks to search. One line in the
- * card turns "there is an index" into "here is what to look for".
- */
+/** Record where a session left off. */
 export function recordHandoff(store, scope, sessionId, claim, at = Date.now()) {
   const text = bounded(oneLine(claim).trim(), 120)
   if (!text) return null
@@ -478,82 +807,258 @@ export function handoffFor(store, scope) {
 /** Cue terms and entities of a message, in the shape the read path takes. */
 export const cuesOf = text => ({ terms: termSet(text), entities: entitySet(text) })
 
+// ============================================================================
+// Innovation 1: Session-Frozen L0 Envelope Builder (KV-Cache Safe, CJK-Fair)
+// ============================================================================
+
+const L0_KIND_ORDER = Object.freeze({
+  constraint: 0,
+  procedural: 1,
+  strategy: 2,
+  decision: 3,
+  reference: 4,
+  artifact: 5,
+  progress: 6,
+})
+
+function normalizeAxioms(axioms) {
+  if (!axioms) return []
+  const list = []
+  const rawItems = typeof axioms === 'string'
+    ? axioms.split(/\r?\n/).map(line => line.replace(/^\s*[-*•]\s+/, '').trim()).filter(Boolean)
+    : Array.isArray(axioms)
+      ? axioms.map(item => typeof item === 'string' ? item : (item?.text ?? item?.claim ?? ''))
+      : Array.isArray(axioms?.axioms)
+        ? axioms.axioms.map(item => typeof item === 'string' ? item : (item?.text ?? item?.claim ?? ''))
+        : []
+  for (const item of rawItems) {
+    const clean = oneLine(String(item ?? '')).trim().toLowerCase()
+    if (clean.length < 4) continue
+    list.push({ text: clean, tokens: [...new Set([...termSet(clean, 64), ...entitySet(clean)])] })
+  }
+  return list
+}
+
+function duplicatesAxiom(claim, axiomList) {
+  if (!axiomList.length) return false
+  const norm = oneLine(String(claim ?? '')).trim().toLowerCase()
+  if (!norm) return false
+  const claimTokens = [...new Set([...termSet(norm, 64), ...entitySet(norm)])]
+  for (const ax of axiomList) {
+    if (ax.text === norm) return true
+    if (norm.length >= 8 && (ax.text.includes(norm) || norm.includes(ax.text))) return true
+    if (claimTokens.length >= 2 && ax.tokens.length >= 2 && similarity(claimTokens, ax.tokens) >= 0.85) return true
+  }
+  return false
+}
+
 /**
- * The per-turn card. Empty until the graph has something worth saying, so it costs nothing.
+ * Build the 100% session-frozen L0 system-prefix envelope (`dsh-soul:l0`).
  *
- * Two orderings, one switch. `dynamics: false` keeps the 1.5 behaviour — pinned, then kind, then
- * newest. `dynamics: true` routes through `graph-memory`, where the card is ranked by how likely
- * each memory is to be needed now (base level + working memory + cue + graph context), with
- * lateral inhibition so one topic cannot fill it.
- *
- * `now` is threaded through so the card is a pure function of (graph, clock bucket): every call
- * inside one five-minute bucket renders identical bytes, recalls included. Each change appends a
- * new runtime-context snapshot to the model's history, so a card that changes less costs less.
+ * Guarantees:
+ * - Deterministic sort `(kind, created, id)` — ZERO timestamps, ZERO fluctuating activation floats.
+ * - CJK-fair `estTokens()` accounting (no 3x UTF-8 byte penalty for Chinese).
+ * - Budget split: top pinned invariants (<=300 tok) + compact L0 topic/glob index (<=200 tok)
+ *   + previous-session handoff (<=50 tok), skipping any duplicate already present in `axioms` (`AGENTS.md`).
+ */
+export function buildFrozenL0(
+  store,
+  scope,
+  { budgetTokens = 550, branch = '*', handoff = null, axioms = null, sessionId = null } = {},
+) {
+  const budget = Math.max(120, Math.floor(Number(budgetTokens) || 550))
+  const pinCap = Math.floor((budget * 300) / 550)
+  const indexCap = Math.floor((budget * 200) / 550)
+  const handoffCap = Math.max(30, budget - pinCap - indexCap)
+
+  const activeBranch = typeof branch === 'string' && branch.trim() ? branch.trim() : '*'
+  const all = store.activeNodes(scope, Math.max(store.maxNodes ?? 500, 500), { branch: activeBranch === '*' ? null : activeBranch })
+  const contradictions = typeof store.contradictionsFor === 'function'
+    ? store.contradictionsFor(scope, all.map(n => n.id))
+    : new Map()
+
+  const axiomList = normalizeAxioms(axioms)
+  let skippedAxioms = 0
+
+  const deterministicSort = (a, b) =>
+    ((L0_KIND_ORDER[a.kind] ?? 9) - (L0_KIND_ORDER[b.kind] ?? 9))
+    || ((Number(a.created) || 0) - (Number(b.created) || 0))
+    || String(a.id).localeCompare(String(b.id))
+
+  const eligible = all.filter(node => {
+    if (!node || node.valid_to != null || node.state !== 'active') return false
+    if (!node.pin && contradictions.has(node.id)) return false
+    if (duplicatesAxiom(node.claim, axiomList)) { skippedAxioms++; return false }
+    return true
+  })
+
+  const pinned = eligible.filter(n => Boolean(n.pin)).sort(deterministicSort)
+  const unpinned = eligible
+    .filter(n => !n.pin && ['constraint', 'procedural', 'strategy', 'decision', 'reference'].includes(n.kind))
+    .sort(deterministicSort)
+
+  const nodeIds = []
+  const seenClaims = new Set()
+
+  // 1) Top pinned invariants (<=300 tok at default 550)
+  const pinLines = []
+  let pinnedTokens = 0
+  if (pinned.length) {
+    const header = '[Pinned Invariants]'
+    let used = estTokens(header)
+    for (const node of pinned) {
+      const claim = oneLine(node.claim).trim()
+      if (!claim || seenClaims.has(claim)) continue
+      const badge = node.stale_check ? ' [needs-verify]' : ''
+      const line = `- [${node.kind}] ${claim}${badge}`
+      const cost = estTokens(line)
+      if (used + cost > pinCap) continue
+      pinLines.push(line)
+      used += cost
+      seenClaims.add(claim)
+      nodeIds.push(node.id)
+    }
+    if (pinLines.length) pinnedTokens = used
+  }
+
+  // 2) Compact L0 topic/glob index (<=200 tok at default 550): `id | kind | glob | title`
+  const indexLines = []
+  let indexTokens = 0
+  if (unpinned.length) {
+    const header = '[L0 Index] (use soul_recall / soul_topic for details)'
+    let used = estTokens(header)
+    for (const node of unpinned) {
+      const title = bounded(oneLine(node.claim).trim(), 96)
+      if (!title || seenClaims.has(title)) continue
+      const glob = node.paths_glob
+        ? oneLine(node.paths_glob)
+        : (node.anchor?.startsWith('file:') ? oneLine(node.anchor.slice(5)) : '*')
+      const line = `${node.id} | ${node.kind} | ${glob} | ${title}`
+      const cost = estTokens(line)
+      if (used + cost > indexCap) break
+      indexLines.push(line)
+      used += cost
+      seenClaims.add(title)
+      nodeIds.push(node.id)
+    }
+    if (indexLines.length) indexTokens = used
+  }
+
+  // 3) Previous-session handoff (<=50 tok, strictly ZERO timestamps for KV-cache stability!)
+  let handoffLine = ''
+  let handoffTokens = 0
+  const ho = handoff ?? handoffFor(store, scope)
+  const hoClaim = typeof ho === 'string'
+    ? oneLine(ho).trim()
+    : (ho && (!sessionId || !ho.session || ho.session !== sessionId) ? oneLine(ho.claim ?? '').trim() : '')
+  if (hoClaim && !seenClaims.has(hoClaim)) {
+    let candidate = `[Handoff] ${hoClaim}`
+    if (estTokens(candidate) > handoffCap) {
+      // Trim conservatively to fit handoffCap
+      let trimmed = hoClaim
+      while (trimmed.length > 8 && estTokens(`[Handoff] ${trimmed}…`) > handoffCap) {
+        trimmed = trimmed.slice(0, Math.floor(trimmed.length * 0.8))
+      }
+      candidate = `[Handoff] ${trimmed}…`
+    }
+    const cost = estTokens(candidate)
+    if (cost <= handoffCap) {
+      handoffLine = candidate
+      handoffTokens = cost
+    }
+  }
+
+  const sections = []
+  if (pinLines.length) sections.push(['[Pinned Invariants]', ...pinLines].join('\n'))
+  if (indexLines.length) sections.push(['[L0 Index] (use soul_recall / soul_topic for details)', ...indexLines].join('\n'))
+  if (handoffLine) sections.push(handoffLine)
+
+  const text = sections.join('\n\n')
+  const tokens = text ? estTokens(text) : 0
+  return {
+    text,
+    tokens,
+    pinnedTokens,
+    indexTokens,
+    handoffTokens,
+    budget,
+    budgetTokens: budget,
+    skippedAxioms,
+    nodeIds,
+    frozen: true,
+  }
+}
+
+/**
+ * The per-turn card (legacy / dynamics projection).
+ * Preserves byte-exact v2.3.0 compatibility for `tests/projection.test.mjs`, while passing
+ * `contradictedIds` into `project()` in default mode (P0-5).
  */
 export function projectionText(store, scope, budget = 600, { sessionId = null, dynamics = false, promote = false, now = undefined, cues = null, turn = null } = {}) {
-  const admitted = store.cardAdmission ? new Set(store.db.prepare(`SELECT node FROM activation WHERE scope=? AND source='tool' AND turn IS NOT NULL GROUP BY node HAVING COUNT(DISTINCT turn)>=2`).all(scope).map(r=>r.node)) : null
+  const admitted = store.cardAdmission ? new Set(store.db.prepare(`SELECT node FROM activation WHERE scope=? AND source='tool' AND turn IS NOT NULL GROUP BY node HAVING COUNT(DISTINCT turn)>=2`).all(scope).map(r => r.node)) : null
   const allow = n => !admitted || n.kind !== 'progress' || n.pin || admitted.has(n.id)
   const nodes = dynamics ? null : store.activeNodes(scope, 200).filter(allow)
-  const view = dynamics ? memoryView(store, scope, { now: now ?? Date.now(), cues, context: driftOf(store, scope), turn: Number.isInteger(turn) ? turn : currentTurn(store, scope) }) : null
-  if (dynamics ? !view.list.length : !nodes.length) return ''
-  // Say how far back the index actually reaches. A silent boundary is worse than a short one:
-  // "查不到" would be indistinguishable from "不存在".
+  const viewObj = dynamics ? memoryView(store, scope, { now: now ?? Date.now(), cues, context: driftOf(store, scope), turn: Number.isInteger(turn) ? turn : currentTurn(store, scope) }) : null
+  if (dynamics ? !viewObj.list.length : !nodes.length) return ''
   const coverage = store.spanCoverage(scope)
   const line = coverage.spans
-    ? `[索引] ${coverage.spans} 条可检索（seq ${coverage.from}–${coverage.to}${coverage.sessions > 1 ? `，跨 ${coverage.sessions} 个会话` : ""}；用 soul_recall）`
+    ? `[索引] ${coverage.spans} 条可检索（seq ${coverage.from}–${coverage.to}${coverage.sessions > 1 ? `，跨 ${coverage.sessions} 个会话` : ''}；用 soul_recall）`
     : ''
-  // Only from a *previous* session: inside the same session the card already carries the work.
   const handoff = handoffFor(store, scope)
   const previous = handoff && sessionId && handoff.session !== sessionId
     ? `[上次会话 ${new Date(handoff.at).toISOString().slice(0, 10)}] ${oneLine(handoff.claim)}`
     : ''
-  // Do not say the same sentence twice: the handoff line already carries it.
   const room = Math.max(160, budget - Buffer.byteLength(line) - Buffer.byteLength(previous) - 2)
   let card = ''
   if (dynamics) {
-    card = render({ ...view, list: view.list.filter(entry => allow(entry) && entry.claim !== handoff?.claim) }, { budget: room })
+    card = render({ ...viewObj, list: viewObj.list.filter(entry => allow(entry) && entry.claim !== handoff?.claim) }, { budget: room })
   } else {
     const body = previous ? nodes.filter(node => node.claim !== handoff.claim) : nodes
-    // `referenceLast` only when a feature that manufactures reference nodes is on. Off by
-    // default so an upgrade without config changes renders the same bytes as 1.5.
-    card = body.length ? project(body, { budget: room, referenceLast: dynamics || promote }) : ''
+    const contradictions = typeof store.contradictionsFor === 'function'
+      ? store.contradictionsFor(scope, body.map(n => n.id))
+      : new Map()
+    const contradictedIds = contradictions.size ? new Set(contradictions.keys()) : null
+    card = body.length ? project(body, { budget: room, referenceLast: dynamics || promote, contradictedIds }) : ''
   }
   return [previous, card, line].filter(Boolean).join('\n')
 }
 
-/**
- * Close the coverage gap left by extraction, at the end of a turn.
- *
- * Extraction is deliberately narrow, so an environment fact — an error code, a version, a path
- * that only appeared inside a tool result — never becomes a node. A reference node turns it from
- * a coin-flip lexical search into a term lookup, at zero checkpoint bytes. Runs after `capture`.
- */
+/** Close the coverage gap left by extraction, at the end of a turn. */
 export function promoteTurn(store, scope, events, { max = 2, now = Date.now(), session = null } = {}) {
   const blocks = normalize(events)
   if (!blocks.length) return []
   return promoteUncovered(store, scope, blocks, { max, now, session })
 }
 
-/**
- * Recall: lexical and entity hits as seeds, one hop of neighbours, and a spread over the rest.
- *
- * Superseded and retired rows are searched too — "this was replaced by X" and "this was retired"
- * are answers, and better ones than silence. They are never spread *from* and never wired into
- * anything: an obsolete claim must not pull its old associations back into the live graph.
- *
- * One ranking for the candidates, in both modes: how far the spread reached, how strongly the
- * candidate is tied to the hits, and — when the dynamics view is present — how likely it is to be
- * needed. 2.0 ranked by activation alone with the view and not at all without it (an inverted
- * condition returned 0 for every pair), so association weights never decided anything.
- */
-export function legacyCandidates(store, scope, query, limit) {
+/** In-RAM last recall trace per `(Store, scope)` for `/soul why` (`formatWhy`). */
+const LAST_TRACE = new WeakMap()
+
+export function setLastRecallTrace(store, scope, trace) {
+  if (!store || !scope || !trace) return
+  let byScope = LAST_TRACE.get(store)
+  if (!byScope) { byScope = new Map(); LAST_TRACE.set(store, byScope) }
+  byScope.set(scope, trace)
+}
+
+export function lastRecallTrace(store, scope) {
+  return LAST_TRACE.get(store)?.get(scope) ?? null
+}
+
+/** Legacy candidate lookup (batch-fetched, zero N+1). */
+export function legacyCandidates(store, scope, query, limit, { branch = null, includeSuperseded = true, includeRetired = true } = {}) {
   const queryTerms = termSet(query)
   const queryEntities = entitySet(query)
-  const lexical = store.searchNodes(scope, queryTerms, limit, { includeSuperseded: true, includeRetired: true })
-  // An exact path or package is a better match than any bigram overlap: entity hits lead.
-  const byEntity = queryEntities.length
+  const lexical = store.searchNodes(scope, queryTerms, limit, { includeSuperseded, includeRetired, branch })
+  const entityNodeIds = queryEntities.length
     ? store.db.prepare(`SELECT DISTINCT node FROM mention WHERE scope=? AND entity IN (${queryEntities.map(() => '?').join(',')})`)
-      .all(scope, ...queryEntities).map(row => store.nodeRow(row.node)).filter(Boolean)
+      .all(scope, ...queryEntities).map(row => row.node)
+    : []
+  const byEntity = entityNodeIds.length
+    ? store.nodesByIds(entityNodeIds).filter(n =>
+      n.scope === scope
+      && (includeRetired || n.state === 'active')
+      && (includeSuperseded || n.valid_to == null)
+      && (!branch || !n.branch || n.branch === '*' || n.branch === branch))
     : []
   const seen = new Set()
   const hits = []
@@ -565,8 +1070,52 @@ export function legacyCandidates(store, scope, query, limit) {
   return hits
 }
 
-export function recall(store, scope, query, { limit = 8, dynamicsView = null, spread = true, turn = null, previousObject = null, evidenceSpans = [] } = {}) {
-  const direct = (store.rankedRecall ? rankedCandidates : legacyCandidates)(store, scope, query, limit)
+export function recall(
+  store,
+  scope,
+  query,
+  {
+    limit = 8,
+    dynamicsView = null,
+    spread = true,
+    turn = null,
+    previousObject = null,
+    evidenceSpans = [],
+    recordTelemetry = !store.evidenceRecall,
+    hybrid = Boolean(store.rankedRecall),
+    includeV3Meta = Boolean(hybrid),
+    branch = null,
+    history = true,
+    allowEmbed = false,
+    queryVec = null,
+    embedder = null,
+    now = typeof store?.now === 'function' ? store.now() : Date.now(),
+  } = {},
+) {
+  let direct = []
+  let whyTrace = null
+  let hybridPpr = null
+  const scoreById = new Map()
+
+  if (hybrid) {
+    const rr = rankedRecall(store, scope, query, {
+      limit,
+      includeSuperseded: history,
+      includeRetired: true,
+      branch,
+      now,
+      allowEmbed,
+      queryVec,
+      embedder,
+    })
+    direct = rr.nodes
+    whyTrace = rr.trace
+    hybridPpr = rr.pprMap ?? null
+    for (const item of rr.items) scoreById.set(item.id, item.scores)
+  } else {
+    direct = legacyCandidates(store, scope, query, limit, { branch, includeSuperseded: history, includeRetired: true })
+  }
+
   const evidenceHits = []
   const evidenceIds = new Set()
   for (const span of evidenceSpans) for (const row of store.nodesAt(scope, span.session, span.seq)) {
@@ -574,7 +1123,7 @@ export function recall(store, scope, query, { limit = 8, dynamicsView = null, sp
     evidenceIds.add(row.id)
     evidenceHits.push({ ...row, via: 'source_span' })
   }
-  const cues = store.adaptiveRecall ? cueCandidates(store,scope,query,previousObject,limit) : []
+  const cues = store.adaptiveRecall ? cueCandidates(store, scope, query, previousObject, limit) : []
   const seen = new Set()
   const hits = []
   for (const row of [...evidenceHits, ...cues, ...direct]) {
@@ -585,14 +1134,9 @@ export function recall(store, scope, query, { limit = 8, dynamicsView = null, sp
   const liveHits = hits.filter(row => (!row.via || row.via === 'source_span') && row.state === 'active' && !row.valid_to)
   const t = Number.isInteger(turn) ? turn : currentTurn(store, scope)
 
-  if (!store.evidenceRecall) for (const row of hits) if (!row.via || row.via === 'source_span') store.activate(scope, { node: row.id, query: String(query ?? ''), source: 'recall', turn: t })
-
-
   const neighbours = store.neighbours(scope, liveHits.map(row => row.id), { associative: true })
     .filter(row => row.state === 'active' && !row.valid_to)
-  // Fire together, wire together: live hits retrieved by one cue are linked to each other, and
-  // to the first ring around them. 2.0 only paired hits with existing neighbours, so two
-  // isolated memories retrieved together never became associated.
+
   const pairs = []
   const add = (a, b) => {
     if (a === b || pairs.length >= 24) return
@@ -602,9 +1146,27 @@ export function recall(store, scope, query, { limit = 8, dynamicsView = null, sp
   const top = liveHits.slice(0, 4)
   for (let i = 0; i < top.length; i++) for (let j = i + 1; j < top.length; j++) add(top[i].id, top[j].id)
   for (const hit of top) for (const near of neighbours.slice(0, 6)) add(hit.id, near.id)
-  if (!store.evidenceRecall) for (const pair of pairs) store.link(scope, { ...pair, rel: 'coactivated', delta: 0.1 })
 
-  const spreadRank = spread ? spreadFrom(store, scope, liveHits) : new Map()
+  if (recordTelemetry && (hits.length || pairs.length)) {
+    // Batch all recall telemetry writes into one SQLite transaction (instead of up to 30
+    // auto-commits) and fold coactivation deltas into the cached sparse graph in place.
+    store.tx(() => {
+      let activated = false
+      for (const row of hits) {
+        if (!row.via || row.via === 'source_span') {
+          store.activate(scope, { node: row.id, query: String(query ?? ''), source: 'recall', turn: t, prune: false })
+          activated = true
+        }
+      }
+      if (activated) store.pruneActivations(scope)
+      for (const pair of pairs) store.link(scope, { ...pair, rel: 'coactivated', delta: 0.1, bumpEpoch: false })
+    })
+    patchCoactivation(store, scope, pairs, { delta: 0.1 })
+  }
+
+  // Hybrid recall already ran directed PPR over the cached sparse graph; reuse it instead of
+  // re-scanning the whole node/edge/mention tables for a second, redundant spread.
+  const spreadRank = !spread ? new Map() : hybridPpr ?? spreadFrom(store, scope, liveHits)
   const extra = spread ? transitive(store, spreadRank, hits, neighbours, limit) : []
 
   const strengths = strengthsTo(store, scope, hits)
@@ -618,15 +1180,69 @@ export function recall(store, scope, query, { limit = 8, dynamicsView = null, sp
     .map(row => ({ row, rank: rankOf(row) }))
     .sort((a, b) => b.rank - a.rank || a.row.id.localeCompare(b.row.id))
     .map(({ row }) => row)
+
+  // Single batched contradiction lookup for all hits + neighbours (zero N+1).
+  const allDescribedIds = [...hits, ...ordered].map(row => row.id)
+  const contradictions = typeof store.contradictionsFor === 'function'
+    ? store.contradictionsFor(scope, allDescribedIds)
+    : new Map()
+
+  if (!whyTrace) {
+    const weights = routeQueryWeights(query)
+    whyTrace = {
+      query: String(query ?? ''),
+      mode: 'legacy',
+      weights,
+      items: hits.map((row, idx) => {
+        const decay = Number(fadeAvailability(row, now).toFixed(4))
+        const q = Number((Number.isFinite(Number(row.q_value)) ? Number(row.q_value) : 0.5).toFixed(3))
+        const bm25 = row.bm !== undefined && Number.isFinite(Number(row.bm)) ? Number(Math.abs(Number(row.bm)).toFixed(4)) : Number((1 / (1 + idx)).toFixed(4))
+        const ppr = Number((spreadRank.get(row.id) ?? 0).toFixed(4))
+        const finalScore = Number((bm25 * (0.5 + 0.5 * decay) * (0.35 + 0.65 * q)).toFixed(4))
+        const scores = { bm25, ppr, vec: 0, rrf: 0, decay, q, finalScore, score: finalScore, weights }
+        scoreById.set(row.id, scores)
+        return {
+          id: row.id,
+          kind: row.kind,
+          claim: row.claim,
+          session: row.session ?? null,
+          seq: row.seq ?? null,
+          anchor: row.anchor ?? null,
+          git_sha: row.git_sha ?? null,
+          ...scores,
+          scores,
+        }
+      }),
+    }
+  }
+  setLastRecallTrace(store, scope, whyTrace)
+
+  // v3 metadata (q_value, branch, session/seq, scores, whyTrace) is opt-in so the default
+  // path keeps returning exactly the v2.3.0 shape.
+  const shape = item => includeV3Meta ? item : stripV3Meta(item)
   return {
     query: String(query ?? ''),
-    hits: hits.map(row => ({ ...describe(store, scope, row, dynamicsView), ...(row.via ? { via: row.via } : {}) })),
-    neighbours: ordered.map(row => ({ ...describe(store, scope, row, dynamicsView), strength: Math.round((strengths.get(row.id) ?? 0) * 100) / 100,
-      ...(spreadRank.has(row.id) ? { reach: Number(spreadRank.get(row.id).toFixed(3)) } : {}) })),
-    next: successors(store, scope, liveHits),
-    links: store.evidenceRecall ? 0 : pairs.length,
+    hits: hits.map(row => shape({
+      ...describe(row, dynamicsView, contradictions, includeV3Meta ? scoreById : null),
+      ...(row.via ? { via: row.via } : {}),
+    })),
+    neighbours: ordered.map(row => shape({
+      ...describe(row, dynamicsView, contradictions, includeV3Meta ? scoreById : null),
+      strength: Math.round((strengths.get(row.id) ?? 0) * 100) / 100,
+      ...(spreadRank.has(row.id) ? { reach: Number(spreadRank.get(row.id).toFixed(3)) } : {}),
+    })),
+    next: successors(store, scope, liveHits).map(shape),
+    links: recordTelemetry ? pairs.length : 0,
     spread: spreadRank.size,
+    ...(includeV3Meta ? { whyTrace } : {}),
   }
+}
+
+const V3_ONLY_FIELDS = ['q_value', 'branch', 'session', 'seq', 'stale_check', 'needsVerify', 'superseded_by', 'scores']
+function stripV3Meta(item) {
+  const out = { ...item }
+  for (const key of V3_ONLY_FIELDS) delete out[key]
+  return out
 }
 
 /** Rank the live project graph from the live hits, entities included, or nothing. */
@@ -640,20 +1256,16 @@ function spreadFrom(store, scope, hits) {
   return propagate(nodes, edges, hits, { mentions })
 }
 
-/**
- * Nodes the walk reached that one hop did not. The cut is low (0.05 of the peak) and the real
- * filter is the top-k slice: on a three-node chain a two-hop node scores 0.11, so any absolute
- * cut tuned on a large graph silently drops the far hop on a small one.
- */
+/** Nodes the walk reached that one hop did not (batched fetch, zero N+1). */
 function transitive(store, rank, hits, neighbours, limit) {
   if (!rank.size) return []
   const skip = new Set([...hits.map(row => row.id), ...neighbours.map(row => row.id)])
-  return [...rank.entries()]
+  const wantedIds = [...rank.entries()]
     .filter(([id, share]) => share >= 0.05 && !skip.has(id))
     .sort((a, b) => b[1] - a[1])
     .slice(0, limit * 2)
-    .map(([id]) => store.nodeRow(id))
-    .filter(Boolean)
+    .map(([id]) => id)
+  return wantedIds.length ? store.nodesByIds(wantedIds) : []
 }
 
 /** Strongest associative edge from each node to any hit, in one query. */
@@ -661,9 +1273,12 @@ function strengthsTo(store, scope, hits) {
   const out = new Map()
   if (!hits.length) return out
   const ids = new Set(hits.map(row => row.id))
-  const slots = [...ids].map(() => '?').join(',')
-  const rows = store.db.prepare(`SELECT src, dst, w FROM edge WHERE scope=? AND rel NOT IN ('supersedes','contradicts')
-    AND (src IN (${slots}) OR dst IN (${slots}))`).all(scope, ...ids, ...ids)
+  const idList = [...ids]
+  const slots = idList.map(() => '?').join(',')
+  const rows = store.db.prepare(`SELECT src, dst, w FROM edge WHERE scope=? AND rel NOT IN ('supersedes','contradicts','tombstones') AND src IN (${slots})
+    UNION ALL
+    SELECT src, dst, w FROM edge WHERE scope=? AND rel NOT IN ('supersedes','contradicts','tombstones') AND dst IN (${slots})`)
+    .all(scope, ...idList, scope, ...idList)
   for (const row of rows) {
     const other = ids.has(row.src) ? row.dst : row.src
     out.set(other, Math.max(out.get(other) ?? 0, row.w))
@@ -671,71 +1286,86 @@ function strengthsTo(store, scope, hits) {
   return out
 }
 
-/** "And after that, usually…": the strongest `precedes` successors of the hits. */
+/** "And after that, usually…": the strongest `precedes` successors of the hits (batched, zero N+1). */
 function successors(store, scope, hits, { limit = 3 } = {}) {
   if (!hits.length) return []
   const ids = hits.map(row => row.id)
+  const idSet = new Set(ids)
   const rows = store.db.prepare(`SELECT dst, MAX(w) w FROM edge WHERE scope=? AND rel='precedes' AND src IN (${ids.map(() => '?').join(',')})
     GROUP BY dst ORDER BY w DESC LIMIT ?`).all(scope, ...ids, limit * 2)
-  return rows.filter(row => !ids.includes(row.dst)).map(row => store.nodeRow(row.dst))
+  const weightByDst = new Map()
+  const dstIds = []
+  for (const row of rows) {
+    if (idSet.has(row.dst)) continue
+    weightByDst.set(row.dst, row.w)
+    dstIds.push(row.dst)
+  }
+  if (!dstIds.length) return []
+  return store.nodesByIds(dstIds)
     .filter(node => node && node.state === 'active' && !node.valid_to)
     .slice(0, limit)
-    .map(node => ({ ...view(node), strength: Math.round(rows.find(row => row.dst === node.id).w * 100) / 100 }))
+    .map(node => ({ ...view(node), strength: Math.round((weightByDst.get(node.id) ?? 0) * 100) / 100 }))
 }
 
-/** Node view plus provenance, contradiction and the numbers the read path used. */
-function describe(store, scope, row, dynamicsView) {
+/** Node view plus provenance, contradiction and the numbers the read path used (zero N+1). */
+function describe(row, dynamicsView, contradictions, scoreById) {
   const base = view(row)
-  const by = store.db.prepare("SELECT src FROM edge WHERE scope=? AND rel='contradicts' AND dst=?").all(scope, row.id).map(r => r.src)
+  const by = contradictions?.get(row.id) ?? []
   if (by.length) base.contradictedBy = by
   if (row.session && Number.isInteger(row.seq) && row.seq >= 0) base.source = { session: row.session, seq: row.seq }
+  const scores = scoreById?.get(row.id)
+  if (scores) base.scores = scores
   const entry = dynamicsView?.byId.get(row.id)
   return entry ? { ...base, A: Number(entry.A.toFixed(3)), need: Number(entry.need.toFixed(2)), deg: entry.deg, core: entry.core } : base
 }
 
-/**
- * Write a lookup back as a pointer.
- *
- * A retrieval that succeeded once will be needed again; recording it turns the second question
- * into a card hit instead of another scan. The node is a pointer, not a claim — it says where
- * to look, not what is true there. Maintenance may later fold the span into it (`schematize`).
- */
+/** Write a lookup back as a pointer. */
 export function recordLookup(store, scope, query, spans) {
   const q = String(query ?? '').trim()
   if (!q || !Array.isArray(spans) || !spans.length) return null
   const first = spans[0]
   const id = hash(`${scope}\u0000lookup\u0000${q.toLowerCase()}`).slice(0, 16)
-  store.recordNodes(scope, { nodes: [{
-    id, kind: 'reference', claim: `常用检索：${bounded(q, 40)}`,
+  const claim = `常用检索：${bounded(q, 40)}`
+  const existing = store.nodeRow(id)
+  if (existing && existing.state === 'active' && existing.claim === claim) {
+    store.db.prepare('UPDATE node SET support=support+1, seen=? WHERE id=?').run(store.now(), id)
+    return id
+  }
+  const node = {
+    id, kind: 'reference', claim,
     anchor: `seq:${first.seq}`, seq: first.seq, session: first.session ?? null, source: 'lookup',
-  }] })
+    branch: '*',
+  }
+  node.context_text = buildNodeContextText(node)
+  store.recordNodes(scope, { nodes: [node] })
   return id
 }
 
-/** The neighbourhood of one node, ranked by edge weight. */
+/** The neighbourhood of one node, ranked by edge weight (batched, zero N+1). */
 export function neighbourhood(store, scope, id, { limit = 8 } = {}) {
   const seen = new Set()
-  const out = []
+  const ordered = []
   for (const row of store.edgesOf(scope, id)) {
     const other = row.src === id ? row.dst : row.src
     if (seen.has(other)) continue
-    const node = store.nodeRow(other)
-    if (!node) continue
     seen.add(other)
-    out.push({ ...view(node), rel: row.rel, strength: Math.round(row.w * 100) / 100 })
+    ordered.push({ other, rel: row.rel, w: row.w })
+    if (ordered.length >= limit * 2) break
+  }
+  if (!ordered.length) return []
+  const byId = new Map(store.nodesByIds(ordered.map(x => x.other)).map(n => [n.id, n]))
+  const out = []
+  for (const item of ordered) {
+    const node = byId.get(item.other)
+    if (!node) continue
+    out.push({ ...view(node), rel: item.rel, strength: Math.round(item.w * 100) / 100 })
     if (out.length >= limit) break
   }
   return out
 }
 
 /**
- * Fold duplicate nodes into one.
- *
- * The duplicates come from writers that hash different strings (`recordLookup` the query,
- * `promoteTurn` the claim, corrections the statement), so the same fact through two paths is two
- * rows. Only exact claims merge, and only within a kind: a similarity threshold would merge
- * "use pnpm" with "do not use pnpm". The survivor is the better-connected one; the absorbed
- * node's edges are re-pointed, its support is added, and it is retired, not deleted.
+ * Fold duplicate nodes into one (batched degree lookup, zero N+1 inside sort).
  */
 export function mergeDuplicates(store, scope, { limit = store.maxNodes } = {}) {
   const nodes = store.activeNodes(scope, limit)
@@ -747,17 +1377,31 @@ export function mergeDuplicates(store, scope, { limit = store.maxNodes } = {}) {
     else groups.set(key, [node])
   }
 
+  // Precompute edge counts once if any duplicate group exists.
+  let hasDups = false
+  for (const list of groups.values()) if (list.length >= 2) { hasDups = true; break }
+  if (!hasDups) return []
+
+  const edgesByNode = new Map()
+  const allEdges = typeof store.edgesForScope === 'function'
+    ? store.edgesForScope(scope)
+    : store.db.prepare('SELECT * FROM edge WHERE scope=?').all(scope)
+  for (const edge of allEdges) {
+    let a = edgesByNode.get(edge.src); if (!a) edgesByNode.set(edge.src, a = []); a.push(edge)
+    let b = edgesByNode.get(edge.dst); if (!b) edgesByNode.set(edge.dst, b = []); b.push(edge)
+  }
+
   const merged = []
   for (const list of groups.values()) {
     if (list.length < 2) continue
     const ranked = [...list].sort((a, b) =>
-      store.edgesOf(scope, b.id).length - store.edgesOf(scope, a.id).length
+      ((edgesByNode.get(b.id)?.length ?? 0) - (edgesByNode.get(a.id)?.length ?? 0))
       || Number(b.support) - Number(a.support)
       || Number(b.hits) - Number(a.hits)
       || Number(a.created) - Number(b.created))
     const keep = ranked[0]
     for (const node of ranked.slice(1)) {
-      for (const edge of store.edgesOf(scope, node.id)) {
+      for (const edge of edgesByNode.get(node.id) ?? []) {
         const src = edge.src === node.id ? keep.id : edge.src
         const dst = edge.dst === node.id ? keep.id : edge.dst
         if (src === dst) continue
@@ -768,6 +1412,7 @@ export function mergeDuplicates(store, scope, { limit = store.maxNodes } = {}) {
           .run(Number(node.support) || 1, Number(node.hits) || 0, keep.id)
         store.db.prepare("UPDATE node SET state='retired' WHERE id=?").run(node.id)
       })
+      if (typeof store.graphEpoch === 'number') store.graphEpoch++
       merged.push({ id: node.id, into: keep.id, claim: keep.claim })
     }
   }
@@ -779,16 +1424,7 @@ export function mergeDuplicates(store, scope, { limit = store.maxNodes } = {}) {
 /** Edges that are learned from use, and therefore decay; structure and similarity do not. */
 export const LEARNED = Object.freeze(['coactivated', 'precedes'])
 
-/**
- * Sleep: what an idle pass does to the graph.
- *
- *   1. decay — only learned edges fade. `derived` is provenance and `related` is a property of
- *      two claims; decaying them deleted true structure after enough passes.
- *   2. homeostatic scaling — no node may hold more than `budget` of learned weight, so a hub that
- *      every recall reinforces cannot keep growing (Turrigiano's synaptic scaling).
- *   3. schematization — a lookup that has been needed twice gets the span it points to folded
- *      into its claim, so the third time the card carries the fact, not the pointer.
- */
+/** Sleep: what an idle pass does to the graph. */
 export function consolidate(store, scope, { factor = 0.97, floor = 0.05, budget = 3 } = {}) {
   const removed = store.decayEdges(scope, { factor, floor, rels: [...LEARNED] })
   const scaled = store.scaleEdges(scope, { rels: [...LEARNED], budget })
@@ -828,22 +1464,25 @@ export const view = node => ({
   id: node.id, kind: node.kind, claim: node.claim, anchor: node.anchor ?? null,
   pin: Boolean(node.pin), weight: Number(node.weight) || 1, hits: Number(node.hits) || 0,
   state: node.state,
-  // `valid_to` is set when a later claim replaced this one. Recall says so explicitly, because
-  // a stale fact returned as current is worse than a stale fact returned as stale.
+  q_value: Number.isFinite(Number(node.q_value)) ? Number(node.q_value) : 0.5,
+  ...(node.branch ? { branch: node.branch } : {}),
+  ...(node.session ? { session: node.session } : {}),
+  ...(Number.isInteger(Number(node.seq)) && Number(node.seq) >= 0 ? { seq: Number(node.seq) } : {}),
+  ...(node.stale_check ? { stale_check: 1, needsVerify: true } : {}),
+  ...(node.superseded_by ? { superseded_by: node.superseded_by } : {}),
   ...(node.valid_to ? { supersededAt: Number(node.valid_to) } : {}),
 })
 
 /**
  * Content fingerprint of a project file, or null when it cannot be read safely.
- * Bounded on purpose: an artifact node must never make a turn read a 200 MB file.
  */
 export function fileFingerprint(cwd, path) {
   try {
     const root = resolve(cwd)
     const full = resolve(root, String(path ?? ''))
     if (full !== root && !full.startsWith(root + sep)) return null
-    const stat = statSync(full)
-    if (!stat.isFile() || stat.size > 2 * 1024 * 1024) return null
+    const info = statSync(full)
+    if (!info.isFile() || info.size > 2 * 1024 * 1024) return null
     return hash(readFileSync(full))
   } catch { return null }
 }

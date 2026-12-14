@@ -38,7 +38,7 @@ const MIN_EDGE_WEIGHT = 0.1
 // `supersedes` means "replaced" and `contradicts` means "corrected": neither is an association.
 // Letting them carry the walk would make an obsolete claim look central precisely because
 // something newer points at it.
-export const NON_ASSOCIATIVE = new Set(['supersedes', 'contradicts'])
+export const NON_ASSOCIATIVE = new Set(['supersedes', 'contradicts', 'tombstones'])
 
 /** Time quantum for the projection: same bucket, same bytes. */
 export const QUANTUM_MS = 5 * 60_000
@@ -292,7 +292,8 @@ export function memoryView(store, scope, { now = Date.now(), quantum = QUANTUM_M
       id: node.id, kind: node.kind, claim: node.claim, pin: Boolean(node.pin),
       hits: Number(node.hits) || 0, seq: Number(node.seq) || 0, created: Number(node.created) || 0,
       anchor: node.anchor ?? null,
-      A: availability(B), need, score: need + Math.log(importance),
+      A: availability(B), fadeA: fadeAvailability(node, at), qValue: Number(node.q_value ?? 0.5),
+      need, score: need + Math.log(importance),
       deg: degree.get(node.id) ?? 0, core: core.get(node.id) ?? 0,
       importance, salience, contradicted: contradicted.has(node.id),
       entities: mentions.get(node.id) ?? [],
@@ -553,6 +554,8 @@ export function explain(view, ids, { limit = 12 } = {}) {
     if (!entry) return { id, missing: true }
     return {
       id, kind: entry.kind, A: Number(entry.A.toFixed(3)),
+      fadeA: entry.fadeA !== undefined ? Number(entry.fadeA.toFixed(3)) : undefined,
+      qValue: entry.qValue !== undefined ? Number(entry.qValue.toFixed(3)) : undefined,
       need: Number(entry.need.toFixed(2)), score: Number(entry.score.toFixed(2)),
       cue: Number(entry.cue.toFixed(2)), reach: Number(entry.reach.toFixed(2)),
       deg: entry.deg, core: entry.core,
@@ -561,4 +564,464 @@ export function explain(view, ids, { limit = 12 } = {}) {
       fate: entry.pin ? 'pinned' : entry.contradicted ? 'contradicted' : entry.A <= view.q25 ? 'periphery' : 'active',
     }
   })
+}
+
+// ============================================================================
+// v3.0: Directed MAGMA 4-View PPR, FadeMem Decay, MemRL Reranker & Self-Healing
+// ============================================================================
+
+const ROUTER_DEBUG = /(?:error|fail|stack|为什么|报错|失败|崩|回归)/i
+const ROUTER_TIMELINE = /(?:上次|之前|顺序|之后|history|sequence|after)/i
+const ROUTER_ARCH = /(?:设计|架构|依赖|模块|file|path|refactor)/i
+
+/**
+ * Zero-LLM query-adaptive edge router (<0.5ms) selecting weights across the
+ * 4 orthogonal MAGMA graph views (`entity`, `causal`, `temporal`, `semantic`).
+ */
+export function routeQueryWeights(query) {
+  const q = String(query ?? '')
+  if (ROUTER_DEBUG.test(q)) return { entity: 0.25, causal: 0.45, temporal: 0.20, semantic: 0.10 }
+  if (ROUTER_TIMELINE.test(q)) return { entity: 0.20, causal: 0.20, temporal: 0.45, semantic: 0.15 }
+  if (ROUTER_ARCH.test(q)) return { entity: 0.45, causal: 0.15, temporal: 0.10, semantic: 0.30 }
+  return { entity: 0.35, causal: 0.25, temporal: 0.15, semantic: 0.25 }
+}
+
+/**
+ * In-RAM cached sparse directed multi-view adjacency + entity mention hubs,
+ * keyed by `(Store, scope)` and invalidated automatically whenever `store.graphEpoch` advances.
+ *
+ * Per-vertex out-weight sums are precomputed once per view so PPR never re-scans the graph.
+ */
+const GRAPH_CACHE = new WeakMap()
+const VIEW_INDEX = Object.freeze({ entity: 0, causal: 1, temporal: 2, semantic: 3 })
+const VIEW_NAMES = Object.freeze(['entity', 'causal', 'temporal', 'semantic'])
+const PPR_EPSILON = 1e-4
+
+export function getSparseGraph(store, scope, { minWeight = MIN_EDGE_WEIGHT } = {}) {
+  const epoch = typeof store?.graphEpoch === 'number' ? store.graphEpoch : null
+  const dataVersion = store?.db ? (store.db.prepare('PRAGMA data_version').get()?.data_version ?? 0) : 0
+  const cacheKey = epoch !== null ? `${epoch}:${dataVersion}` : null
+  if (cacheKey !== null) {
+    const cached = GRAPH_CACHE.get(store)?.get(scope)
+    if (cached && cached.cacheKey === cacheKey && cached.minWeight === minWeight) return cached
+  }
+
+  const limit = Math.max(store.maxNodes ?? 500, 1000)
+  const nodes = store.activeNodes(scope, limit)
+  const n = nodes.length
+  const nodeIndex = new Map()
+  const nodeById = new Map()
+  for (let i = 0; i < n; i++) {
+    nodeIndex.set(nodes[i].id, i)
+    nodeById.set(nodes[i].id, nodes[i])
+  }
+
+  const edges = typeof store.edgesForScope === 'function'
+    ? store.edgesForScope(scope)
+    : statements(store).edge.all(scope)
+
+  const mentionRows = typeof store.mentionsForScope === 'function'
+    ? store.mentionsForScope(scope)
+    : store.db.prepare('SELECT node, entity FROM mention WHERE scope=?').all(scope)
+
+  // Group mentions by entity (for active nodes only) to compute inverse-fan weights.
+  const entityHolders = new Map()
+  for (const row of mentionRows) {
+    const idx = nodeIndex.get(row.node)
+    if (idx === undefined) continue
+    const key = String(row.entity).toLowerCase()
+    let list = entityHolders.get(key)
+    if (!list) entityHolders.set(key, list = [])
+    list.push(idx)
+  }
+
+  // Build bipartite entity hubs for entities shared by 2..maxFan nodes. The cap keeps giant
+  // hubs (an entity half the graph mentions) from flooding PPR with near-uniform mass.
+  const maxFan = Math.min(48, Math.max(8, Math.floor(n * 0.25)))
+  const entityHubIndex = new Map() // entity -> vertex index >= n
+  let totalVerts = n
+  for (const [entity, holders] of entityHolders) {
+    if (holders.length >= 2 && holders.length <= maxFan) {
+      entityHubIndex.set(entity, totalVerts++)
+    }
+  }
+
+  // Adjacency list: each vertex holds `{ to, w, view, vi }` directed entries.
+  const out = Array.from({ length: totalVerts }, () => [])
+  const vsum = VIEW_NAMES.map(() => new Float64Array(totalVerts))
+  const push = (from, to, w, view) => {
+    const vi = VIEW_INDEX[view]
+    const link = { to, w, view, vi, from }
+    out[from].push(link)
+    vsum[vi][from] += w
+    return link
+  }
+
+  // View 1: entity hubs, inverse-fan weighted `1 / Math.log(1 + fan(e))`.
+  for (const [entity, hubIdx] of entityHubIndex) {
+    const holders = entityHolders.get(entity)
+    const invFan = 1 / Math.log(1 + holders.length)
+    for (const u of holders) {
+      push(u, hubIdx, invFan, 'entity')
+      push(hubIdx, u, invFan, 'entity')
+    }
+  }
+
+  // Views 2, 3, 4: directed causal, directed temporal, bidirectional semantic.
+  const semanticLinks = new Map() // "a|b" (a<b) -> [linkAB, linkBA] for incremental coactivation patches
+  for (const edge of edges) {
+    if (NON_ASSOCIATIVE.has(edge.rel)) continue
+    const w = Number(edge.w ?? 1)
+    if (!(w >= minWeight)) continue
+    const a = nodeIndex.get(edge.src)
+    const b = nodeIndex.get(edge.dst)
+    if (a === undefined || b === undefined || a === b) continue
+    switch (edge.rel) {
+      case 'derived':
+      case 'fixes':
+      case 'caused_by':
+        push(a, b, 0.85 * w, 'causal')
+        push(b, a, 0.35 * w, 'causal')
+        break
+      case 'precedes':
+        push(a, b, 0.85 * w, 'temporal')
+        push(b, a, 0.30 * w, 'temporal')
+        break
+      case 'related':
+      case 'coactivated':
+      default: {
+        const l1 = push(a, b, w, 'semantic')
+        const l2 = push(b, a, w, 'semantic')
+        if (edge.rel === 'coactivated') semanticLinks.set(a < b ? `${a}|${b}` : `${b}|${a}`, [l1, l2])
+        break
+      }
+    }
+  }
+
+  const graph = {
+    epoch,
+    cacheKey,
+    minWeight,
+    nodes,
+    nodeCount: n,
+    totalVerts,
+    nodeIndex,
+    nodeById,
+    entityHolders,
+    entityHubIndex,
+    maxFan,
+    out,
+    vsum,
+    semanticLinks,
+    scratchPrefer: new Float64Array(totalVerts),
+    scratchMass: new Float64Array(totalVerts),
+    scratchNext: new Float64Array(totalVerts),
+  }
+
+  if (cacheKey !== null) {
+    let byScope = GRAPH_CACHE.get(store)
+    if (!byScope) { byScope = new Map(); GRAPH_CACHE.set(store, byScope) }
+    byScope.set(scope, graph)
+  }
+  return graph
+}
+
+/**
+ * Fold freshly written `coactivated` edges into the cached sparse graph in place, so the
+ * per-recall Hebbian wiring never forces a full SQLite rebuild of a multi-thousand-node graph.
+ * The caller writes the rows with `store.link(..., { bumpEpoch: false })`; this keeps the RAM
+ * view in step. A no-op when nothing is cached for the scope.
+ */
+export function patchCoactivation(store, scope, pairs, { delta = 0.1, cap = 5 } = {}) {
+  const graph = GRAPH_CACHE.get(store)?.get(scope)
+  if (!graph || !pairs?.length) return false
+  const epoch = typeof store?.graphEpoch === 'number' ? store.graphEpoch : null
+  const dataVersion = store?.db ? (store.db.prepare('PRAGMA data_version').get()?.data_version ?? 0) : 0
+  if (graph.cacheKey !== `${epoch}:${dataVersion}`) return false // already stale: next call rebuilds
+  const semantic = VIEW_INDEX.semantic
+  for (const { src, dst } of pairs) {
+    const a = graph.nodeIndex.get(src)
+    const b = graph.nodeIndex.get(dst)
+    if (a === undefined || b === undefined || a === b) continue
+    const key = a < b ? `${a}|${b}` : `${b}|${a}`
+    const existing = graph.semanticLinks.get(key)
+    if (existing) {
+      for (const link of existing) {
+        const next = Math.min(cap, link.w + delta)
+        graph.vsum[semantic][link.from] += next - link.w
+        link.w = next
+      }
+    } else {
+      const w = Math.min(cap, delta)
+      if (!(w >= graph.minWeight)) continue
+      const l1 = { to: b, w, view: 'semantic', vi: semantic, from: a }
+      const l2 = { to: a, w, view: 'semantic', vi: semantic, from: b }
+      graph.out[a].push(l1)
+      graph.out[b].push(l2)
+      graph.vsum[semantic][a] += w
+      graph.vsum[semantic][b] += w
+      graph.semanticLinks.set(key, [l1, l2])
+    }
+  }
+  return true
+}
+
+/**
+ * 8-Step Sparse Directed Multi-View Personalized PageRank (MAGMA + HippoRAG-2).
+ *
+ * Seeded by BOTH top lexical passage hits (`seedNodes`) AND matched entity hubs (`seedEntities`).
+ * Frontier-sparse: only vertices carrying mass above `1e-6` are expanded, so a 5k-node graph
+ * costs a few hundred vertex visits per step instead of a full sweep.
+ * Returns a `Map<nodeId, normalizedScore>` in `[0, 1]` with `.weights` and `.epoch` attached.
+ */
+export function directedPPR(
+  store,
+  scope,
+  { query = '', seedNodes = [], seedEntities = [], steps = 8, alpha = 0.5, weights = null, minWeight = MIN_EDGE_WEIGHT } = {},
+) {
+  const viewWeights = weights ?? routeQueryWeights(query)
+  const rank = new Map()
+  rank.weights = viewWeights
+
+  const graph = getSparseGraph(store, scope, { minWeight })
+  rank.epoch = graph.epoch
+  if (!graph.nodeCount) return rank
+
+  const { totalVerts, nodeCount, nodeIndex, entityHolders, entityHubIndex, maxFan, out, nodes, vsum } = graph
+  const prefer = graph.scratchPrefer
+  let mass = graph.scratchMass
+  let next = graph.scratchNext
+  const seedIdx = []
+  let active = []
+  let touched = []
+  let seeded = 0
+  const seed = (idx, amount) => {
+    if (prefer[idx] === 0) seedIdx.push(idx)
+    prefer[idx] += amount
+  }
+
+  try {
+    // Seed 1: passage hits
+    for (const s of seedNodes ?? []) {
+      const id = typeof s === 'string' ? s : s?.id
+      const idx = nodeIndex.get(id)
+      if (idx === undefined) continue
+      const amount = typeof s === 'object' && s !== null ? Math.max(0.2, Number(s.score ?? 1) || 1) : 1
+      seed(idx, amount)
+      seeded++
+    }
+
+    // Seed 2: matched entity hubs (and directly seed single-holder entities)
+    const seenEntities = new Set()
+    for (const raw of seedEntities ?? []) {
+      const entity = String(raw ?? '').toLowerCase()
+      if (!entity || seenEntities.has(entity)) continue
+      seenEntities.add(entity)
+      const holders = entityHolders.get(entity)
+      if (!holders?.length) continue
+      const invFan = 1 / Math.log(1 + holders.length)
+      const hubIdx = entityHubIndex.get(entity)
+      if (hubIdx !== undefined) {
+        seed(hubIdx, invFan)
+        seeded++
+      } else if (holders.length === 1) {
+        seed(holders[0], invFan)
+        seeded++
+      } else {
+        // High-fan entity skipped from hub creation: light direct split over its freshest holders
+        // (nodes arrive newest-first), capped so one ubiquitous entity cannot seed the whole graph.
+        const top = holders.length > maxFan ? holders.slice(0, maxFan) : holders
+        const share = invFan / top.length
+        for (const u of top) seed(u, share)
+        seeded++
+      }
+    }
+
+    if (!seeded) return rank
+
+    let totalPrefer = 0
+    for (const i of seedIdx) totalPrefer += prefer[i]
+    if (!(totalPrefer > 0)) return rank
+    for (const i of seedIdx) prefer[i] /= totalPrefer
+
+    // Per-vertex weighted out-degree under the active view weights, from the precomputed view sums.
+    const vw0 = Math.max(0, Number(viewWeights.entity) || 0)
+    const vw1 = Math.max(0, Number(viewWeights.causal) || 0)
+    const vw2 = Math.max(0, Number(viewWeights.temporal) || 0)
+    const vw3 = Math.max(0, Number(viewWeights.semantic) || 0)
+    const vw = [vw0, vw1, vw2, vw3]
+    const vs0 = vsum[0], vs1 = vsum[1], vs2 = vsum[2], vs3 = vsum[3]
+
+    for (const i of seedIdx) { mass[i] = prefer[i]; active.push(i) }
+    const stay = 1 - alpha
+
+    for (let step = 0; step < steps; step++) {
+      touched = []
+      for (const i of seedIdx) {
+        const v = alpha * prefer[i]
+        if (next[i] === 0 && v > 0) touched.push(i)
+        next[i] += v
+      }
+      let dangling = 0
+      for (let a = 0; a < active.length; a++) {
+        const i = active[a]
+        const m = mass[i]
+        mass[i] = 0
+        if (!(m > PPR_EPSILON)) continue
+        const denom = vw0 * vs0[i] + vw1 * vs1[i] + vw2 * vs2[i] + vw3 * vs3[i]
+        if (!(denom > 0)) { dangling += m; continue }
+        const scale = (stay * m) / denom
+        const links = out[i]
+        for (let k = 0; k < links.length; k++) {
+          const link = links[k]
+          const w = vw[link.vi]
+          if (w > 0) {
+            const to = link.to
+            if (next[to] === 0) touched.push(to)
+            next[to] += scale * link.w * w
+          }
+        }
+      }
+      if (dangling > 0) {
+        const dScale = stay * dangling
+        for (const i of seedIdx) {
+          const v = dScale * prefer[i]
+          if (next[i] === 0 && v > 0) touched.push(i)
+          next[i] += v
+        }
+      }
+      const spent = mass
+      mass = next
+      next = spent
+      active = touched
+      touched = []
+    }
+
+    let peak = 0
+    for (let a = 0; a < active.length; a++) {
+      const i = active[a]
+      if (i < nodeCount && mass[i] > peak) peak = mass[i]
+    }
+    if (!(peak > 0)) return rank
+    const cutoff = peak * 1e-3
+    for (let a = 0; a < active.length; a++) {
+      const i = active[a]
+      if (i < nodeCount && mass[i] >= cutoff) rank.set(nodes[i].id, mass[i] / peak)
+    }
+    return rank
+  } finally {
+    for (let k = 0; k < seedIdx.length; k++) prefer[seedIdx[k]] = 0
+    for (let k = 0; k < active.length; k++) mass[active[k]] = 0
+    for (let k = 0; k < touched.length; k++) next[touched[k]] = 0
+  }
+}
+
+/**
+ * FadeMem differential stretched-exponential decay parameters per memory kind.
+ */
+export const FADE_PARAMS = Object.freeze({
+  constraint: Object.freeze({ lambda: 0.015, beta: 0.6 }),
+  procedural: Object.freeze({ lambda: 0.015, beta: 0.6 }),
+  strategy: Object.freeze({ lambda: 0.015, beta: 0.6 }),
+  decision: Object.freeze({ lambda: 0.04, beta: 0.7 }),
+  artifact: Object.freeze({ lambda: 0.08, beta: 0.8 }),
+  reference: Object.freeze({ lambda: 0.08, beta: 0.8 }),
+  progress: Object.freeze({ lambda: 0.18, beta: 0.85 }),
+})
+
+/**
+ * FadeMem stretched-exponential availability in `(0, 1]`.
+ *
+ *   A(m, t) = exp(-(lambda_kind / (1 + 0.5 * helpful)) * (deltaDays ^ beta_kind))
+ *
+ * Pinned nodes (`pin = 1`) have `lambda = 0` and never decay (`1.0`).
+ */
+export function fadeAvailability(node, now = Date.now()) {
+  if (!node) return 0
+  if (node.pin) return 1
+  const params = FADE_PARAMS[node.kind] ?? FADE_PARAMS.progress
+  const created = Number(node.created) || 0
+  const lastHelpful = node.last_helpful_at != null && Number.isFinite(Number(node.last_helpful_at))
+    ? Number(node.last_helpful_at)
+    : created
+  const anchorTime = Math.max(created, lastHelpful)
+  const deltaDays = Math.max(0, (Number(now) - anchorTime) / DAY)
+  if (deltaDays === 0) return 1
+  const helpful = Math.max(0, Number(node.helpful) || 0)
+  const rate = params.lambda / (1 + 0.5 * helpful)
+  return Math.exp(-rate * (deltaDays ** params.beta))
+}
+
+/**
+ * MemRL composite retrieval reranker:
+ *   rrfNorm * (0.5 + 0.5 * availability) * (0.35 + 0.65 * qValue) * penalty
+ */
+export function compositeScore({ rrfNorm = 0, availability: avail = 1, qValue = 0.5, contradicted = false, stale = false, superseded = false } = {}) {
+  const base = Math.max(0, Number(rrfNorm) || 0)
+  const a = Math.max(0, Math.min(1, Number.isFinite(Number(avail)) ? Number(avail) : 1))
+  const q = Math.max(0.05, Math.min(1.0, Number.isFinite(Number(qValue)) ? Number(qValue) : 0.5))
+  const penalty = (contradicted ? 0.35 : 1) * (stale ? 0.65 : 1) * (superseded ? 0.55 : 1)
+  return base * (0.5 + 0.5 * a) * (0.35 + 0.65 * q) * penalty
+}
+
+/**
+ * MemRL contextual-bandit EMA Q-value update, clamped to `[0.05, 1.0]`.
+ */
+export function updateQ(qOld, reward, alpha) {
+  const current = Number.isFinite(Number(qOld)) ? Number(qOld) : 0.5
+  const r = Math.max(-1, Math.min(1, Number(reward) || 0))
+  // Punish faster than we reward: a harmful rule must fall below the demotion line in <= 4 turns.
+  const a = Math.max(0, Math.min(1, Number(alpha ?? (r < 0 ? 0.30 : 0.25))))
+  const next = (1 - a) * current + a * ((r + 1) / 2)
+  return Math.max(0.05, Math.min(1.0, Math.round(next * 10000) / 10000))
+}
+
+/**
+ * Automatic self-healing soft-retirement (0 LLM):
+ *   1) Non-pinned node with `harmful >= 3 && q_value < 0.25` -> `state = 'retired'` (`q_self_demote`).
+ *   2) Non-pinned node with `fadeAvailability(node, now) < 0.12 && age >= 14d && helpful === 0`
+ *      -> `state = 'retired'` (`fademem_decay`), even if it has incidental edges!
+ */
+export function runSelfHealingGC(store, scope, now = store.now(), { limit = 100 } = {}) {
+  if (!Number.isFinite(now)) throw new TypeError('now must be a finite timestamp')
+  const rows = store.db.prepare(`SELECT * FROM node
+    WHERE scope=? AND state='active' AND valid_to IS NULL AND pin=0
+    ORDER BY seen ASC, created ASC, id ASC`).all(scope).map(row => store.parseNode(row))
+
+  const retireStmt = store.db.prepare("UPDATE node SET state='retired', seen=? WHERE id=? AND scope=? AND state='active' AND valid_to IS NULL AND pin=0")
+  const retired = []
+  const qDemoted = []
+  const fadeRetired = []
+
+  store.tx(() => {
+    for (const node of rows) {
+      if (retired.length >= limit) break
+      const harmful = Number(node.harmful) || 0
+      const q = Number.isFinite(Number(node.q_value)) ? Number(node.q_value) : 0.5
+      const helpful = Number(node.helpful) || 0
+      const ageDays = Math.max(0, (now - Number(node.created || 0)) / DAY)
+
+      let reason = null
+      if (harmful >= 3 && q < 0.25) {
+        reason = 'q_self_demote'
+      } else if (helpful === 0 && ageDays >= 14 && fadeAvailability(node, now) < 0.12) {
+        reason = 'fademem_decay'
+      }
+      if (!reason) continue
+
+      const res = retireStmt.run(now, node.id, scope)
+      if (res.changes) {
+        retired.push({ id: node.id, reason })
+        if (reason === 'q_self_demote') {
+          qDemoted.push(node.id)
+          store.log?.({ scope, action: 'q_self_demote', actor: 'memrl', detail: { node: node.id, q_value: q, harmful } })
+        } else {
+          fadeRetired.push(node.id)
+        }
+      }
+    }
+    if (retired.length && typeof store.graphEpoch === 'number') store.graphEpoch++
+  })
+
+  return { retired, ids: retired.map(r => r.id), qDemoted, fadeRetired }
 }

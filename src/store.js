@@ -1,12 +1,12 @@
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { hash, id, day, clean, bounded, oneLine, redact, redactData, redactText, terms as termSet, sameTask, entities, NODE_TERMS } from './util.js'
+import { hash, id, day, clean, bounded, oneLine, redact, redactData, redactText, terms as termSet, sameTask, entities, similarity, NODE_TERMS } from './util.js'
 import { segment } from './span-index.js'
 import { prepareGraphSearch } from './graph-search.js'
 import { prepareCues } from './recall-cues.js'
 
-export const SCHEMA_VERSION = 9
+export const SCHEMA_VERSION = 10
 
 /** Retention caps for the two append-only tables. Oldest rows go first. */
 export const MAX_SPANS_PER_SCOPE = 20000
@@ -16,6 +16,34 @@ const jsonText = value => value === null || value === undefined ? null : bounded
 const parseJson = (value, fallback) => {
   if (!value) return fallback
   try { return JSON.parse(value) } catch { return fallback }
+}
+
+function buildContextText(node) {
+  if (typeof node?.context_text === 'string' && node.context_text.trim()) {
+    return bounded(oneLine(redactText(node.context_text)), 240)
+  }
+  const parts = []
+  if (node?.kind) parts.push(`kind:${node.kind}`)
+  if (node?.branch && node.branch !== '*') parts.push(`branch:${node.branch}`)
+  if (node?.anchor && String(node.anchor).startsWith('file:')) parts.push(`files:${String(node.anchor).slice(5)}`)
+  if (node?.paths_glob) parts.push(`glob:${node.paths_glob}`)
+  if (node?.source) parts.push(`source:${node.source}`)
+  return parts.length ? `[${parts.join(' ')}]` : ''
+}
+
+function ftsMatchQuery(queryOrTerms) {
+  const raw = Array.isArray(queryOrTerms) ? queryOrTerms : termSet(String(queryOrTerms ?? ''), NODE_TERMS)
+  const tokens = []
+  const seen = new Set()
+  for (const t of raw) {
+    const cleanToken = String(t ?? '').replaceAll('"', '').trim()
+    if (!cleanToken || !/[\p{L}\p{N}]/u.test(cleanToken)) continue
+    if (seen.has(cleanToken)) continue
+    seen.add(cleanToken)
+    tokens.push(`"${cleanToken}"`)
+    if (tokens.length >= 48) break
+  }
+  return tokens.join(' OR ')
 }
 
 /**
@@ -31,7 +59,7 @@ const parseJson = (value, fallback) => {
  * - `ledger` is append-only: every adoption must be explainable after the fact.
  */
 export class Store {
-  constructor(path, { now = Date.now, maxNodes = 500, tieredRetention = false, rankedRecall = false, adaptiveRecall = false } = {}) {
+  constructor(path, { now = Date.now, maxNodes = 500, tieredRetention = false, rankedRecall = false, adaptiveRecall = false, readOnly = false } = {}) {
     this.now = now
     // The configured cap, so the automatic prune after every write honours `memory.maxNodes`
     // instead of a hard-coded 500 that only `/mem prune` could override.
@@ -39,9 +67,21 @@ export class Store {
     this.tieredRetention = tieredRetention
     this.rankedRecall = rankedRecall
     this.adaptiveRecall = adaptiveRecall
+    this.readOnly = Boolean(readOnly)
+    this.graphEpoch = 0
+    if (this.readOnly) {
+      this.db = new DatabaseSync(path, { readOnly: true })
+      this.db.exec('PRAGMA busy_timeout=5000;')
+      const version = this.db.prepare('PRAGMA user_version').get().user_version
+      if (version > SCHEMA_VERSION) {
+        this.db.close()
+        throw new Error(`数据库版本 ${version} 高于插件支持的 ${SCHEMA_VERSION}`)
+      }
+      return
+    }
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true })
     this.db = new DatabaseSync(path)
-    this.db.exec(`PRAGMA busy_timeout=200; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;`)
+    this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;`)
     const version = this.db.prepare('PRAGMA user_version').get().user_version
     if (version > SCHEMA_VERSION) {
       this.db.close()
@@ -232,6 +272,17 @@ export class Store {
           watermark INTEGER NOT NULL DEFAULT -1,
           PRIMARY KEY(scope, session));
 
+        CREATE TABLE IF NOT EXISTS span_ref(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          scope TEXT NOT NULL,
+          session TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          kind TEXT NOT NULL DEFAULT '',
+          span_id INTEGER NOT NULL REFERENCES span(id) ON DELETE CASCADE,
+          UNIQUE(scope, session, seq));
+        CREATE INDEX IF NOT EXISTS span_ref_span ON span_ref(span_id, id DESC);
+        CREATE INDEX IF NOT EXISTS span_ref_scope ON span_ref(scope, id DESC);
+
         CREATE VIRTUAL TABLE IF NOT EXISTS span_fts USING fts5(text, scope UNINDEXED, session UNINDEXED, seq UNINDEXED);
 
         CREATE TABLE IF NOT EXISTS activation(
@@ -252,10 +303,26 @@ export class Store {
           PRIMARY KEY(scope, node, entity));
         CREATE INDEX IF NOT EXISTS mention_entity ON mention(scope, entity);
 
+        -- Anti-relearning tombstones (3.0): created strictly on explicit human forget.
+        CREATE TABLE IF NOT EXISTS tombstone(
+          id TEXT PRIMARY KEY,
+          scope TEXT NOT NULL,
+          claim_hash TEXT NOT NULL,
+          terms TEXT NOT NULL,
+          entities TEXT NOT NULL,
+          reason TEXT,
+          created INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS tombstone_scope ON tombstone(scope);
+
+        -- Optional float32 embeddings for tool-only hybrid recall (3.0).
+        CREATE TABLE IF NOT EXISTS node_vec(
+          node_id TEXT PRIMARY KEY,
+          dim INTEGER NOT NULL,
+          vec BLOB NOT NULL);
+
         COMMIT;
       `)
-      // v9: where a node came from (host session + event seq), how surprising it was when it
-      // was written, and which turn wrote it; activations say what kind of use they record.
+      // v9 + v10 columns added idempotently for both fresh and upgraded databases.
       const addColumn = (table, column, decl) => {
         const columns = this.db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name)
         if (!columns.includes(column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`)
@@ -265,11 +332,26 @@ export class Store {
       addColumn('node', 'turn', 'INTEGER')
       addColumn('activation', 'source', 'TEXT')
       addColumn('activation', 'turn', 'INTEGER')
+      // v10: bi-temporal revision, branch/glob scoping, MemRL utility & FadeMem decay, contextual FTS.
+      addColumn('node', 'superseded_by', 'TEXT')
+      addColumn('node', 'branch', "TEXT NOT NULL DEFAULT '*'")
+      addColumn('node', 'paths_glob', 'TEXT')
+      addColumn('node', 'git_sha', 'TEXT')
+      addColumn('node', 'event_time', 'INTEGER')
+      addColumn('node', 'stale_check', 'INTEGER NOT NULL DEFAULT 0')
+      addColumn('node', 'q_value', 'REAL NOT NULL DEFAULT 0.5')
+      addColumn('node', 'helpful', 'INTEGER NOT NULL DEFAULT 0')
+      addColumn('node', 'harmful', 'INTEGER NOT NULL DEFAULT 0')
+      addColumn('node', 'last_helpful_at', 'INTEGER')
+      addColumn('node', 'context_text', "TEXT NOT NULL DEFAULT ''")
+      this.db.exec('CREATE INDEX IF NOT EXISTS node_branch ON node(scope, branch, state)')
       // Version 1 databases predate the lesson column; CREATE TABLE IF NOT EXISTS cannot add
       // it, so migrate explicitly before declaring the schema current.
       const episodeColumns = this.db.prepare('PRAGMA table_info(episode)').all().map(c => c.name)
       if (!episodeColumns.includes('lesson')) this.db.exec('ALTER TABLE episode ADD COLUMN lesson TEXT')
       this.db.exec('CREATE INDEX IF NOT EXISTS episode_lesson ON episode(lesson)')
+
+      const hadNodeFts = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='node_fts'").get())
       this.tx(() => {
         if (version < 3) this.scrubObservationData()
         // v7: spans used to be stored verbatim. Redact them in place rather than dropping the
@@ -279,16 +361,64 @@ export class Store {
           const update = this.db.prepare('UPDATE node SET claim=?, terms=? WHERE id=?')
           for (const row of this.db.prepare('SELECT id, claim FROM node').all()) {
             const claim = oneLine(redactText(row.claim))
-            if (claim !== row.claim) update.run(claim, JSON.stringify(termSet(claim)), row.id)
+            if (claim !== row.claim) update.run(claim, JSON.stringify(termSet(claim, NODE_TERMS)), row.id)
           }
         }
-        // v9: node terms used to stop at 80, which cut the tail off long Chinese claims; the
-        // entity index is new. Both are derived from the claim, so recompute them once.
-        if (version > 0 && version < 9) {
-          const update = this.db.prepare('UPDATE node SET terms=? WHERE id=?')
-          const rows = this.db.prepare('SELECT id, scope, claim FROM node').all()
-          for (const row of rows) update.run(JSON.stringify(termSet(row.claim, NODE_TERMS)), row.id)
+        // v9 -> v10 lossless migration: drop legacy node_terms_fts triggers/table and backfill
+        // span_ref, event_time, and upgraded terms/mentions/context_text BEFORE creating node_fts
+        // triggers (external-content FTS5 update triggers fail if triggered before rebuild).
+        if (version > 0 && version < 10) {
+          this.db.exec(`
+            DROP TRIGGER IF EXISTS node_terms_ai;
+            DROP TRIGGER IF EXISTS node_terms_ad;
+            DROP TRIGGER IF EXISTS node_terms_au;
+            DROP TABLE IF EXISTS node_terms_fts;
+            DROP TRIGGER IF EXISTS node_fts_ai;
+            DROP TRIGGER IF EXISTS node_fts_ad;
+            DROP TRIGGER IF EXISTS node_fts_au;
+          `)
+          this.db.exec(`
+            INSERT OR IGNORE INTO span_ref(scope, session, seq, kind, span_id)
+            SELECT scope, session, seq, kind, id FROM span ORDER BY id;
+          `)
+          this.db.exec('UPDATE node SET event_time = valid_from WHERE event_time IS NULL')
+          const updateNode = this.db.prepare('UPDATE node SET terms=?, context_text=? WHERE id=?')
+          const rows = this.db.prepare('SELECT id, scope, kind, claim, anchor, source, branch, paths_glob, context_text FROM node').all()
+          for (const row of rows) {
+            const ctxText = row.context_text ? row.context_text : buildContextText(row)
+            updateNode.run(JSON.stringify(termSet(row.claim, NODE_TERMS)), ctxText, row.id)
+          }
           this.indexMentions(rows)
+        }
+        // Contextualized external-content FTS5 index over node(claim, context_text, terms)
+        // plus (scope, session, seq) covering index for O(log N) `nodesAt()` lookups.
+        this.db.exec(`
+          CREATE INDEX IF NOT EXISTS node_session_seq ON node(scope, session, seq);
+          CREATE VIRTUAL TABLE IF NOT EXISTS node_fts USING fts5(
+            claim,
+            context_text,
+            terms,
+            content='node',
+            content_rowid='rowid'
+          );
+          CREATE TRIGGER IF NOT EXISTS node_fts_ai AFTER INSERT ON node BEGIN
+            INSERT INTO node_fts(rowid, claim, context_text, terms)
+            VALUES (new.rowid, new.claim, new.context_text, new.terms);
+          END;
+          CREATE TRIGGER IF NOT EXISTS node_fts_ad AFTER DELETE ON node BEGIN
+            INSERT INTO node_fts(node_fts, rowid, claim, context_text, terms)
+            VALUES ('delete', old.rowid, old.claim, old.context_text, old.terms);
+          END;
+          CREATE TRIGGER IF NOT EXISTS node_fts_au AFTER UPDATE OF claim, context_text, terms ON node
+          WHEN old.claim IS NOT new.claim OR old.context_text IS NOT new.context_text OR old.terms IS NOT new.terms BEGIN
+            INSERT INTO node_fts(node_fts, rowid, claim, context_text, terms)
+            VALUES ('delete', old.rowid, old.claim, old.context_text, old.terms);
+            INSERT INTO node_fts(rowid, claim, context_text, terms)
+            VALUES (new.rowid, new.claim, new.context_text, new.terms);
+          END;
+        `)
+        if (!hadNodeFts || (version > 0 && version < 10)) {
+          this.db.exec("INSERT INTO node_fts(node_fts) VALUES('rebuild')")
         }
         this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`)
       })
@@ -652,6 +782,16 @@ export class Store {
     return rows.length
   }
 
+  /** Explicitly reopen a retired or compiled lesson so it can be re-evaluated. */
+  reopenLesson(key, reason = 'reopened') {
+    const row = this.db.prepare('SELECT id FROM lesson WHERE id=?').get(key)
+    if (!row) return null
+    const now = this.now()
+    this.db.prepare(`UPDATE lesson SET state='observed', rev=NULL, contradictions=0, last_reason=?, seen=? WHERE id=?`)
+      .run(bounded(redact(String(reason ?? 'reopened')), 300), now, key)
+    return this.lesson(key)
+  }
+
   lessonStats(scope) {
     const counts = { observed: 0, candidate: 0, compiled: 0, retired: 0 }
     for (const row of this.db.prepare('SELECT state, COUNT(*) n FROM lesson WHERE scope=? GROUP BY state').all(scope)) {
@@ -674,6 +814,8 @@ export class Store {
   /**
    * Persist extracted nodes and edges. Repeating the same node only raises its support:
    * recurrence is evidence, but it must never create a second copy of the same claim.
+   * Guarded with `WHERE node.state = 'active'` so deterministic IDs never resurrect
+   * tombstoned or retired rows.
    */
   recordNodes(scope, { nodes = [], edges = [] } = {}) {
     if (!scope || (!nodes.length && !edges.length)) return 0
@@ -683,40 +825,64 @@ export class Store {
       // the evidence stale, so keeping the first one would flag every rewrite as stale.
       const insert = this.db.prepare(`INSERT INTO node(
         id,scope,kind,claim,terms,anchor,hash,source,seq,pin,valid_from,valid_to,recorded_at,
-        weight,support,hits,state,created,seen,session,salience,turn) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(id) DO UPDATE SET support=support+1, seen=excluded.seen, claim=excluded.claim, terms=excluded.terms,
-          hash=COALESCE(excluded.hash, hash), salience=MAX(salience, excluded.salience)`)
+        weight,support,hits,state,created,seen,session,salience,turn,
+        superseded_by,branch,paths_glob,git_sha,event_time,stale_check,q_value,helpful,harmful,last_helpful_at,context_text)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET
+          support=support+1, seen=excluded.seen, claim=excluded.claim, terms=excluded.terms,
+          hash=COALESCE(excluded.hash, hash), salience=MAX(salience, excluded.salience),
+          context_text=CASE WHEN excluded.context_text != '' THEN excluded.context_text ELSE node.context_text END,
+          branch=CASE WHEN excluded.branch != '*' THEN excluded.branch ELSE node.branch END,
+          paths_glob=COALESCE(excluded.paths_glob, node.paths_glob),
+          git_sha=COALESCE(excluded.git_sha, node.git_sha)
+        WHERE node.state = 'active'`)
       const written = []
       for (const node of nodes) {
         // One line per claim: the card renders "- label: claim" and the card is a system
         // prompt, so an embedded newline would forge a second, indistinguishable entry.
         const claim = bounded(oneLine(redactText(String(node.claim ?? ''))), 400)
-        insert.run(node.id, scope, String(node.kind), claim, JSON.stringify(termSet(claim, NODE_TERMS)),
+        const branch = typeof node.branch === 'string' && node.branch.trim() ? node.branch.trim() : '*'
+        const ctxText = buildContextText({ ...node, branch })
+        const validFrom = Number.isFinite(Number(node.valid_from)) ? Number(node.valid_from) : now
+        const validTo = node.valid_to != null && Number.isFinite(Number(node.valid_to)) ? Number(node.valid_to) : null
+        const eventTime = node.event_time != null && Number.isFinite(Number(node.event_time)) ? Number(node.event_time) : validFrom
+        const qValue = node.q_value != null && Number.isFinite(Number(node.q_value)) ? Math.max(0.05, Math.min(1.0, Number(node.q_value))) : 0.5
+        const res = insert.run(
+          node.id, scope, String(node.kind), claim, JSON.stringify(termSet(claim, NODE_TERMS)),
           node.anchor ?? null, node.hash ?? null, node.source ?? null, Number.isFinite(Number(node.seq)) ? Number(node.seq) : 0,
-          node.pin ? 1 : 0, now, null, now, 1, 1, 0, 'active', now, now,
-          node.session ?? null, Number(node.salience) || 0, Number.isInteger(node.turn) ? node.turn : null)
-        written.push({ id: node.id, scope, claim })
+          node.pin ? 1 : 0, validFrom, validTo, now, 1, 1, 0, 'active', now, now,
+          node.session ?? null, Number(node.salience) || 0, Number.isInteger(node.turn) ? node.turn : null,
+          node.superseded_by ?? null, branch, node.paths_glob ?? null, node.git_sha ?? null,
+          eventTime, node.stale_check ? 1 : 0, qValue, Number(node.helpful) || 0, Number(node.harmful) || 0,
+          node.last_helpful_at ?? null, ctxText,
+        )
+        if (res.changes > 0) written.push({ id: node.id, scope, claim })
       }
-      this.indexMentions(written)
+      if (written.length) this.indexMentions(written)
       const link = this.db.prepare('INSERT OR IGNORE INTO edge(id,scope,src,dst,rel,w,created) VALUES (?,?,?,?,?,?,?)')
+      const closeSuperseded = this.db.prepare('UPDATE node SET valid_to=COALESCE(valid_to, ?), superseded_by=COALESCE(superseded_by, ?) WHERE id=? AND scope=?')
       for (const edge of edges) {
         if (!edge?.src || !edge?.dst) continue
         link.run(hash(`${scope}\u0000${edge.src}\u0000${edge.dst}\u0000${edge.rel}`),
           scope, edge.src, edge.dst, String(edge.rel), Number(edge.w) || 1, now)
+        if (edge.rel === 'supersedes') closeSuperseded.run(now, edge.src, edge.dst, scope)
       }
       this.pruneNodes(scope, this.maxNodes)
+      this.graphEpoch++
     })
     return nodes.length
   }
 
   /** Rebuild the entity rows of the given nodes from their claims. */
   indexMentions(rows) {
+    if (!rows?.length) return
     const clear = this.db.prepare('DELETE FROM mention WHERE scope=? AND node=?')
     const add = this.db.prepare('INSERT OR IGNORE INTO mention(scope,node,entity) VALUES (?,?,?)')
     for (const row of rows) {
       clear.run(row.scope, row.id)
       for (const entity of entities(row.claim)) add.run(row.scope, row.id, entity)
     }
+    this.graphEpoch++
   }
 
   /** node id -> entities, for the nodes of one scope. */
@@ -780,6 +946,8 @@ export class Store {
       .run(scope, scope, scope)
     this.db.prepare('DELETE FROM mention WHERE scope=? AND node NOT IN (SELECT id FROM node WHERE scope=?)')
       .run(scope, scope)
+    this.db.prepare('DELETE FROM node_vec WHERE node_id NOT IN (SELECT id FROM node)').run()
+    this.graphEpoch++
   }
 
   parseNode(row) {
@@ -790,30 +958,174 @@ export class Store {
    * Live nodes, pinned first then most recently seen. The default window is the configured cap:
    * a narrower window made the oldest fifth of the graph invisible to every lexical lookup.
    */
-  activeNodes(scope, limit = this.maxNodes, { includeSuperseded = false, includeRetired = false } = {}) {
+  activeNodes(scope, limit = this.maxNodes, { includeSuperseded = false, includeRetired = false, branch = null } = {}) {
+    const branchSql = branch ? "AND branch IN ('*', ?)" : ''
+    const args = branch ? [scope, branch, limit] : [scope, limit]
     return this.db.prepare(`SELECT * FROM node WHERE scope=? AND ${includeRetired ? "state IN ('active','retired','stale')" : "state='active'"}
-      ${includeSuperseded ? '' : 'AND valid_to IS NULL'}
-      ORDER BY pin DESC, seen DESC LIMIT ?`).all(scope, limit).map(row => this.parseNode(row))
+      ${includeSuperseded ? '' : 'AND valid_to IS NULL'} ${branchSql}
+      ORDER BY pin DESC, seen DESC LIMIT ?`).all(...args).map(row => this.parseNode(row))
   }
 
   /** Close a node's validity interval. The row stays; only its claim on the present ends. */
-  supersede(nodeId, at = this.now()) {
-    return this.db.prepare('UPDATE node SET valid_to=?, seen=? WHERE id=? AND valid_to IS NULL')
-      .run(at, at, nodeId).changes ?? 0
+  supersede(nodeId, at = this.now(), supersededBy = null) {
+    const changes = this.db.prepare('UPDATE node SET valid_to=?, seen=?, superseded_by=COALESCE(?, superseded_by) WHERE id=? AND valid_to IS NULL')
+      .run(at, at, supersededBy, nodeId).changes ?? 0
+    if (changes) this.graphEpoch++
+    return changes
   }
 
   nodeRow(id) {
     return this.parseNode(this.db.prepare('SELECT * FROM node WHERE id=?').get(id))
   }
 
+  /** Batch fetch parsed nodes by IDs in input order (deduplicated, chunked to avoid SQL param limits). */
+  nodesByIds(ids = []) {
+    const unique = [...new Set((ids ?? []).filter(Boolean))]
+    if (!unique.length) return []
+    const byId = new Map()
+    for (let i = 0; i < unique.length; i += 500) {
+      const chunk = unique.slice(i, i + 500)
+      const slots = chunk.map(() => '?').join(',')
+      for (const row of this.db.prepare(`SELECT * FROM node WHERE id IN (${slots})`).all(...chunk)) {
+        byId.set(row.id, this.parseNode(row))
+      }
+    }
+    return unique.map(k => byId.get(k)).filter(Boolean)
+  }
+
+  /** Batch fetch contradicting source IDs for a set of node IDs. Returns Map<dstId, srcId[]>. */
+  contradictionsFor(scope, ids = []) {
+    const out = new Map()
+    const unique = [...new Set((ids ?? []).filter(Boolean))]
+    if (!scope || !unique.length) return out
+    for (let i = 0; i < unique.length; i += 500) {
+      const chunk = unique.slice(i, i + 500)
+      const slots = chunk.map(() => '?').join(',')
+      for (const row of this.db.prepare(`SELECT src, dst FROM edge WHERE scope=? AND rel='contradicts' AND dst IN (${slots})`).all(scope, ...chunk)) {
+        const list = out.get(row.dst)
+        if (list) list.push(row.src)
+        else out.set(row.dst, [row.src])
+      }
+    }
+    return out
+  }
+
+  /** All edges in a scope (for cached in-RAM sparse graph construction). */
+  edgesForScope(scope) {
+    return this.db.prepare('SELECT id, src, dst, rel, w, created FROM edge WHERE scope=?').all(scope)
+  }
+
+  /** All mention rows in a scope (for cached in-RAM entity hub construction). */
+  mentionsForScope(scope) {
+    return this.db.prepare('SELECT node, entity FROM mention WHERE scope=?').all(scope)
+  }
+
+  /** Update MemRL utility / decay / lifecycle fields on a node and bump graphEpoch. */
+  updateNodeUtility(nodeId, fields = {}) {
+    if (!nodeId || !fields || typeof fields !== 'object') return null
+    const sets = []
+    const args = []
+    if (fields.q_value !== undefined && Number.isFinite(Number(fields.q_value))) {
+      sets.push('q_value=?')
+      args.push(Math.max(0.05, Math.min(1.0, Number(fields.q_value))))
+    }
+    if (fields.helpful !== undefined && Number.isFinite(Number(fields.helpful))) {
+      sets.push('helpful=?')
+      args.push(Math.max(0, Math.floor(Number(fields.helpful))))
+    } else if (fields.helpfulDelta !== undefined && Number.isFinite(Number(fields.helpfulDelta))) {
+      sets.push('helpful=MAX(0, helpful+?)')
+      args.push(Math.floor(Number(fields.helpfulDelta)))
+    }
+    if (fields.harmful !== undefined && Number.isFinite(Number(fields.harmful))) {
+      sets.push('harmful=?')
+      args.push(Math.max(0, Math.floor(Number(fields.harmful))))
+    } else if (fields.harmfulDelta !== undefined && Number.isFinite(Number(fields.harmfulDelta))) {
+      sets.push('harmful=MAX(0, harmful+?)')
+      args.push(Math.floor(Number(fields.harmfulDelta)))
+    }
+    if (fields.last_helpful_at !== undefined) {
+      sets.push('last_helpful_at=?')
+      args.push(fields.last_helpful_at === null ? null : Number(fields.last_helpful_at))
+    }
+    if (fields.state !== undefined) {
+      sets.push('state=?')
+      args.push(String(fields.state))
+    }
+    if (fields.valid_to !== undefined) {
+      sets.push('valid_to=?')
+      args.push(fields.valid_to === null ? null : Number(fields.valid_to))
+    }
+    if (fields.pin !== undefined) {
+      sets.push('pin=?')
+      args.push(fields.pin ? 1 : 0)
+    }
+    if (!sets.length) return this.nodeRow(nodeId)
+    args.push(nodeId)
+    const changes = this.db.prepare(`UPDATE node SET ${sets.join(', ')} WHERE id=?`).run(...args).changes ?? 0
+    if (changes) this.graphEpoch++
+    return this.nodeRow(nodeId)
+  }
+
+  /** Toggle soft-staleness flag on a node (for decisions/constraints whose referenced files changed). */
+  setNodeStaleCheck(nodeId, val) {
+    const changes = this.db.prepare('UPDATE node SET stale_check=? WHERE id=?').run(val ? 1 : 0, nodeId).changes ?? 0
+    if (changes) this.graphEpoch++
+    return changes
+  }
+
   /**
-   * Term-overlap lookup. Deliberately lexical: an embedding would need a model at write time
-   * and would make every recall unauditable.
+   * Contextualized FTS5 search over `node_fts(claim, context_text, terms)` with BM25 weights
+   * (3.0, 1.5, 1.0). Returns parsed nodes with `.bm` score (lower is better).
    */
-  searchNodes(scope, queryTerms, limit = 12, { includeSuperseded = false, includeRetired = false } = {}) {
-    const wanted = new Set(queryTerms ?? [])
-    if (!wanted.size) return []
-    return this.activeNodes(scope, this.maxNodes * 4, { includeSuperseded, includeRetired })
+  searchNodeTerms(scope, queryOrTerms, limit = 12, { includeSuperseded = false, includeRetired = false, branch = null } = {}) {
+    if (limit <= 0) return []
+    const rawTokens = Array.isArray(queryOrTerms) ? queryOrTerms : termSet(String(queryOrTerms ?? ''), NODE_TERMS)
+    const match = ftsMatchQuery(rawTokens)
+    if (!match) return []
+    const branchSql = branch ? "AND n.branch IN ('*', ?)" : ''
+    const sql = `SELECT n.*, bm25(node_fts, 3.0, 1.5, 1.0) AS bm
+      FROM node_fts JOIN node n ON n.rowid = node_fts.rowid
+      WHERE node_fts MATCH ? AND n.scope = ?
+        AND ${includeRetired ? "n.state IN ('active','retired','stale')" : "n.state='active'"}
+        ${includeSuperseded ? '' : 'AND n.valid_to IS NULL'}
+        ${branchSql}
+      ORDER BY bm ASC, n.seen DESC, n.id ASC LIMIT ?`
+    const runMatch = m => {
+      const args = branch ? [m, scope, branch, limit] : [m, scope, limit]
+      return this.db.prepare(sql).all(...args).map(row => this.parseNode(row))
+    }
+    try {
+      // Fast-path for long multi-token queries: try high-specificity identifiers / 3+ char CJK phrases
+      // first so ubiquitous split subtokens (like "batch" or "src") don't force FTS5 to score 5k rows.
+      if (rawTokens.length >= 6) {
+        const selective = rawTokens.filter(t => {
+          const s = String(t ?? '')
+          return /[a-z0-9_.-]{7,}/i.test(s) || /^[\u4e00-\u9fff]{3,8}$/.test(s)
+        })
+        if (selective.length >= 1 && selective.length < rawTokens.length) {
+          const selMatch = ftsMatchQuery(selective)
+          if (selMatch && selMatch !== match) {
+            const fastRows = runMatch(selMatch)
+            if (fastRows.length >= Math.min(limit, 4)) return fastRows
+          }
+        }
+      }
+      return runMatch(match)
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * Contextualized lexical lookup backed by `node_fts` (BM25 weights 3.0, 1.5, 1.0), with
+   * automatic term-set fallback when a caller passes tokens FTS cannot express.
+   */
+  searchNodes(scope, queryTerms, limit = 12, { includeSuperseded = false, includeRetired = false, branch = null } = {}) {
+    const wanted = new Set(Array.isArray(queryTerms) ? queryTerms : termSet(String(queryTerms ?? ''), NODE_TERMS))
+    if (!wanted.size || limit <= 0) return []
+    const ftsHits = this.searchNodeTerms(scope, [...wanted], limit, { includeSuperseded, includeRetired, branch })
+    if (ftsHits.length) return ftsHits
+    return this.activeNodes(scope, this.maxNodes * 4, { includeSuperseded, includeRetired, branch })
       .map(node => {
         const own = new Set(node.terms)
         let shared = 0
@@ -834,15 +1146,16 @@ export class Store {
   neighbours(scope, ids, { associative = false } = {}) {
     if (!ids.length) return []
     const slots = ids.map(() => '?').join(',')
-    const rows = this.db.prepare(`SELECT * FROM edge WHERE scope=? AND (src IN (${slots}) OR dst IN (${slots}))
-      ${associative ? "AND rel!='supersedes'" : ''}`)
-      .all(scope, ...ids, ...ids)
+    const filter = associative ? "AND rel!='supersedes'" : ''
+    const rows = this.db.prepare(`SELECT src, dst FROM edge WHERE scope=? AND src IN (${slots}) ${filter}
+      UNION ALL
+      SELECT src, dst FROM edge WHERE scope=? AND dst IN (${slots}) ${filter}`)
+      .all(scope, ...ids, scope, ...ids)
+    const idSet = new Set(ids)
     const other = new Set()
-    for (const row of rows) other.add(ids.includes(row.src) ? row.dst : row.src)
-    return [...other]
-      .filter(id => !ids.includes(id))
-      .map(id => this.nodeRow(id))
-      .filter(Boolean)
+    for (const row of rows) other.add(idSet.has(row.src) ? row.dst : row.src)
+    const wanted = [...other].filter(k => !idSet.has(k))
+    return this.nodesByIds(wanted)
   }
 
   /**
@@ -850,11 +1163,11 @@ export class Store {
    * it), `tool` (a tool touched its path), `answer` (the model's reply referred to it). The log
    * is the base-level activation, the Hebbian signal and the GC evidence at once.
    */
-  activate(scope, { node, query = null, source = 'recall', turn = null }) {
+  activate(scope, { node, query = null, source = 'recall', turn = null, prune = true }) {
     this.db.prepare('INSERT INTO activation(id,scope,node,query,at,source,turn) VALUES (?,?,?,?,?,?,?)')
       .run(id(), scope, node, query, this.now(), source, Number.isInteger(turn) ? turn : null)
     this.db.prepare('UPDATE node SET hits=hits+1, weight=MIN(3.0, weight+0.1), seen=? WHERE id=?').run(this.now(), node)
-    this.pruneActivations(scope)
+    if (prune) this.pruneActivations(scope)
   }
 
   /**
@@ -875,8 +1188,95 @@ export class Store {
 
   /** Evidence invalidated by a later state change: withheld from every projection. */
   markStale(nodeId, reason = null) {
-    this.db.prepare("UPDATE node SET state='stale', valid_to=?, seen=? WHERE id=?").run(this.now(), this.now(), nodeId)
+    const changes = this.db.prepare("UPDATE node SET state='stale', valid_to=?, seen=? WHERE id=?").run(this.now(), this.now(), nodeId).changes ?? 0
+    if (changes) this.graphEpoch++
     return reason
+  }
+
+  // -- tombstones (anti-relearning) ----------------------------------------
+
+  parseTombstone(row) {
+    return row ? { ...row, terms: parseJson(row.terms, []), entities: parseJson(row.entities, []) } : null
+  }
+
+  /** Record an explicit human forget tombstone (optionally marking the target node tombstoned). */
+  putTombstone(scope, { id: tid = null, claim, reason = null, nodeId = null } = {}) {
+    const text = oneLine(redactText(String(claim ?? ''))).trim()
+    if (!scope || !text) throw new Error('tombstone 需要 scope 和 claim')
+    const claimHash = hash(text.toLowerCase())
+    const key = tid ?? hash(`${scope}\u0000tombstone\u0000${claimHash}`).slice(0, 16)
+    const now = this.now()
+    const termsJson = JSON.stringify(termSet(text, NODE_TERMS))
+    const entitiesJson = JSON.stringify(entities(text))
+    const cleanReason = reason === null || reason === undefined ? null : bounded(oneLine(redactText(String(reason))), 300)
+    this.tx(() => {
+      this.db.prepare('INSERT OR REPLACE INTO tombstone(id,scope,claim_hash,terms,entities,reason,created) VALUES (?,?,?,?,?,?,?)')
+        .run(key, scope, claimHash, termsJson, entitiesJson, cleanReason, now)
+      if (nodeId) {
+        this.db.prepare("UPDATE node SET state='tombstoned', valid_to=COALESCE(valid_to, ?), pin=0, seen=? WHERE id=? AND scope=?")
+          .run(now, now, nodeId, scope)
+        this.graphEpoch++
+      }
+    })
+    return this.parseTombstone(this.db.prepare('SELECT * FROM tombstone WHERE id=?').get(key))
+  }
+
+  listTombstones(scope, limit = 200) {
+    return this.db.prepare('SELECT * FROM tombstone WHERE scope=? ORDER BY created DESC LIMIT ?')
+      .all(scope, limit).map(row => this.parseTombstone(row))
+  }
+
+  removeTombstone(scope, idOrHash) {
+    return this.db.prepare('DELETE FROM tombstone WHERE scope=? AND (id=? OR claim_hash=?)')
+      .run(scope, String(idOrHash ?? ''), String(idOrHash ?? '')).changes ?? 0
+  }
+
+  /**
+   * Check whether a candidate claim is blocked by an existing tombstone (exact claim_hash OR
+   * entity+term Jaccard >= threshold). Returns the matching tombstone row or null.
+   */
+  matchesTombstone(scope, claim, { threshold = 0.65 } = {}) {
+    const text = oneLine(redactText(String(claim ?? ''))).trim()
+    if (!scope || !text) return null
+    const claimHash = hash(text.toLowerCase())
+    const exact = this.db.prepare('SELECT * FROM tombstone WHERE scope=? AND claim_hash=? LIMIT 1').get(scope, claimHash)
+    if (exact) return this.parseTombstone(exact)
+    const candidateTokens = [...new Set([...termSet(text, NODE_TERMS), ...entities(text)])]
+    if (!candidateTokens.length) return null
+    for (const row of this.listTombstones(scope, 500)) {
+      const tombTokens = [...new Set([...row.terms, ...row.entities])]
+      if (similarity(candidateTokens, tombTokens) >= threshold) return row
+    }
+    return null
+  }
+
+  // -- optional float32 node embeddings ------------------------------------
+
+  putNodeVec(nodeId, vec) {
+    if (!nodeId || !vec) throw new Error('node_vec 需要 nodeId 和 vec')
+    const f32 = vec instanceof Float32Array
+      ? vec
+      : Array.isArray(vec)
+        ? Float32Array.from(vec)
+        : ArrayBuffer.isView(vec)
+          ? new Float32Array(vec.buffer.slice(vec.byteOffset, vec.byteOffset + vec.byteLength))
+          : null
+    if (!f32 || !f32.length) throw new Error('无效向量')
+    const blob = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength)
+    this.db.prepare('INSERT OR REPLACE INTO node_vec(node_id, dim, vec) VALUES (?,?,?)').run(String(nodeId), f32.length, blob)
+    return { node_id: String(nodeId), dim: f32.length }
+  }
+
+  listNodeVecs(scope, { includeInactive = false } = {}) {
+    const rows = this.db.prepare(`SELECT v.node_id, v.dim, v.vec
+      FROM node_vec v JOIN node n ON n.id = v.node_id
+      WHERE n.scope = ? ${includeInactive ? '' : "AND n.state='active' AND n.valid_to IS NULL"}`).all(scope)
+    return rows.map(row => {
+      const bytes = row.vec instanceof Uint8Array ? row.vec : new Uint8Array(row.vec)
+      const copy = new Uint8Array(bytes.byteLength)
+      copy.set(bytes)
+      return { node_id: row.node_id, dim: row.dim, vec: new Float32Array(copy.buffer) }
+    })
   }
 
   memoryStats(scope) {
@@ -903,7 +1303,7 @@ export class Store {
    * Weight is the point: an edge that keeps firing gets stronger, one that never does decays
    * away. That is the only mechanism here that makes the graph learn instead of merely record.
    */
-  link(scope, { src, dst, rel, delta = 0.1, cap = 5, mode = 'add' }) {
+  link(scope, { src, dst, rel, delta = 0.1, cap = 5, mode = 'add', bumpEpoch = true }) {
     if (!scope || !src || !dst || src === dst) return null
     const id = hash(`${scope}\u0000${src}\u0000${dst}\u0000${rel}`)
     const existing = this.db.prepare('SELECT w FROM edge WHERE id=?').get(id)
@@ -916,6 +1316,7 @@ export class Store {
       this.db.prepare('INSERT INTO edge(id,scope,src,dst,rel,w,created) VALUES (?,?,?,?,?,?,?)')
         .run(id, scope, src, dst, String(rel), Math.min(cap, delta), this.now())
     }
+    if (bumpEpoch) this.graphEpoch++
     return id
   }
 
@@ -930,7 +1331,9 @@ export class Store {
     const only = rels?.length ? ` AND rel IN (${rels.map(() => '?').join(',')})` : ''
     const args = rels?.length ? rels : []
     this.db.prepare(`UPDATE edge SET w=w*? WHERE scope=?${only}`).run(factor, scope, ...args)
-    return this.db.prepare(`DELETE FROM edge WHERE scope=? AND w < ?${only}`).run(scope, floor, ...args).changes ?? 0
+    const removed = this.db.prepare(`DELETE FROM edge WHERE scope=? AND w < ?${only}`).run(scope, floor, ...args).changes ?? 0
+    this.graphEpoch++
+    return removed
   }
 
   /**
@@ -956,6 +1359,7 @@ export class Store {
       const f = Math.min(factor(row.src), factor(row.dst))
       if (f < 1) { update.run(row.w * f, row.id); scaled++ }
     }
+    if (scaled) this.graphEpoch++
     return scaled
   }
 
@@ -977,42 +1381,55 @@ export class Store {
   // -- span index ----------------------------------------------------------
 
   /**
-   * Store addressable spans, skipping duplicates by content hash.
-   *
-   * De-duplication is not an optimisation here: a long session repeats the same tool output
-   * and the same error dozens of times, and without it those copies crowd the top of every
-   * result list while the rest of the history stays invisible.
+   * Store addressable spans: deduplicate body in `span` + `span_fts` by `(scope, hash)` while
+   * always upserting `(scope, session, seq) -> span_id` in `span_ref` so provenance lookups
+   * never lose repeated events across sessions or sequence positions.
    */
   putSpans(scope, session, rows) {
     if (!rows?.length) return 0
     let added = 0
+    const sid = String(session)
     this.tx(() => {
       const insert = this.db.prepare('INSERT OR IGNORE INTO span(scope,session,seq,kind,hash,text,bytes) VALUES (?,?,?,?,?,?,?)')
+      const findByHash = this.db.prepare('SELECT id FROM span WHERE scope=? AND hash=?')
       const index = this.db.prepare('INSERT INTO span_fts(rowid, text, scope, session, seq) VALUES (?,?,?,?,?)')
+      const upsertRef = this.db.prepare(`INSERT INTO span_ref(scope,session,seq,kind,span_id) VALUES (?,?,?,?,?)
+        ON CONFLICT(scope,session,seq) DO UPDATE SET kind=excluded.kind, span_id=excluded.span_id`)
+      let refs = 0
       for (const row of rows) {
-        const result = insert.run(scope, session, row.seq, String(row.kind ?? ''), row.hash, row.text, Buffer.byteLength(row.text))
-        if (!result.changes) continue
-        // rowid ties the FTS row to the span row, so a result can carry its session and seq
-        // without a second lookup — and without the seq collision two sessions would cause.
-        index.run(Number(result.lastInsertRowid), row.indexText ?? row.text, scope, session, row.seq)
-        added++
+        const kind = String(row.kind ?? '')
+        const result = insert.run(scope, sid, row.seq, kind, row.hash, row.text, Buffer.byteLength(row.text))
+        let spanId
+        if (result.changes) {
+          spanId = Number(result.lastInsertRowid)
+          index.run(spanId, row.indexText ?? row.text, scope, sid, row.seq)
+          added++
+        } else {
+          spanId = findByHash.get(scope, row.hash)?.id
+        }
+        if (spanId !== undefined) {
+          upsertRef.run(scope, sid, row.seq, kind, spanId)
+          refs++
+        }
       }
-      if (added) this.pruneSpans(scope)
+      if (added || refs) this.pruneSpans(scope)
     })
     return added
   }
 
   /**
-   * Keep the span index bounded per project. Oldest rows go first (id is insertion order);
-   * watermarks are left alone, so a pruned span is gone for good rather than re-ingested.
+   * Keep the span index bounded per project. Prunes oldest `span_ref.id` rows first, then GCs
+   * unreferenced `span` and `span_fts` rows. Watermarks are left alone.
    */
   pruneSpans(scope, limit = MAX_SPANS_PER_SCOPE) {
-    const n = this.db.prepare('SELECT COUNT(*) n FROM span WHERE scope=?').get(scope)?.n ?? 0
+    const n = this.db.prepare('SELECT COUNT(*) n FROM span_ref WHERE scope=?').get(scope)?.n ?? 0
     if (n <= limit) return 0
-    const cutoff = this.db.prepare('SELECT id FROM span WHERE scope=? ORDER BY id DESC LIMIT 1 OFFSET ?').get(scope, limit)?.id
+    const cutoff = this.db.prepare('SELECT id FROM span_ref WHERE scope=? ORDER BY id DESC LIMIT 1 OFFSET ?').get(scope, limit)?.id
     if (cutoff === undefined) return 0
-    this.db.prepare('DELETE FROM span_fts WHERE rowid IN (SELECT id FROM span WHERE scope=? AND id<=?)').run(scope, cutoff)
-    return this.db.prepare('DELETE FROM span WHERE scope=? AND id<=?').run(scope, cutoff).changes ?? 0
+    const removed = this.db.prepare('DELETE FROM span_ref WHERE scope=? AND id<=?').run(scope, cutoff).changes ?? 0
+    this.db.prepare('DELETE FROM span_fts WHERE rowid IN (SELECT id FROM span WHERE scope=? AND id NOT IN (SELECT span_id FROM span_ref WHERE scope=?))').run(scope, scope)
+    this.db.prepare('DELETE FROM span WHERE scope=? AND id NOT IN (SELECT span_id FROM span_ref WHERE scope=?)').run(scope, scope)
+    return removed
   }
 
   spanWatermark(scope, session) {
@@ -1025,21 +1442,59 @@ export class Store {
   }
 
   spanCoverage(scope) {
-    const row = this.db.prepare('SELECT COUNT(*) n, MIN(seq) a, MAX(seq) b, COUNT(DISTINCT session) s FROM span WHERE scope=?').get(scope)
-    return { spans: row?.n ?? 0, from: row?.a ?? null, to: row?.b ?? null, sessions: row?.s ?? 0 }
+    const unique = this.db.prepare('SELECT COUNT(*) n FROM span WHERE scope=?').get(scope)?.n ?? 0
+    const ref = this.db.prepare('SELECT MIN(seq) a, MAX(seq) b, COUNT(DISTINCT session) s FROM span_ref WHERE scope=?').get(scope)
+    if (ref && ref.s > 0) return { spans: unique, from: ref.a ?? null, to: ref.b ?? null, sessions: ref.s ?? 0 }
+    const row = this.db.prepare('SELECT MIN(seq) a, MAX(seq) b, COUNT(DISTINCT session) s FROM span WHERE scope=?').get(scope)
+    return { spans: unique, from: row?.a ?? null, to: row?.b ?? null, sessions: row?.s ?? 0 }
   }
 
-  /** Full-text search over stored spans. bm25 is lower-is-better. */
-  searchSpans(scope, match, limit) {
-    return this.db.prepare(`SELECT s.seq, s.session, s.kind, s.text, bm25(span_fts) score
-      FROM span_fts JOIN span s ON s.id = span_fts.rowid
-      WHERE span_fts MATCH ? AND span_fts.scope=?
-      ORDER BY score LIMIT ?`).all(match, scope, limit)
+  /**
+   * Full-text search over deduplicated spans, joining `span_ref` to prefer the current session
+   * (or newest `span_ref.id`) per matched `span_id`. bm25 is lower-is-better.
+   */
+  searchSpans(scope, match, limit, sessionId = null) {
+    const sid = sessionId === null || sessionId === undefined ? null : String(sessionId)
+    return this.db.prepare(`
+      WITH matched AS (
+        SELECT s.id AS span_id, s.seq AS s_seq, s.session AS s_session, s.kind AS s_kind, s.text, bm25(span_fts) AS score
+        FROM span_fts JOIN span s ON s.id = span_fts.rowid
+        WHERE span_fts MATCH ? AND span_fts.scope = ?
+        ORDER BY score LIMIT ?
+      ),
+      ranked_refs AS (
+        SELECT r.span_id, r.seq, r.session, r.kind, r.id AS ref_id,
+          ROW_NUMBER() OVER (
+            PARTITION BY r.span_id
+            ORDER BY CASE WHEN ? IS NOT NULL AND r.session = ? THEN 0 ELSE 1 END, r.id DESC
+          ) AS rn
+        FROM span_ref r
+        WHERE r.span_id IN (SELECT span_id FROM matched)
+      )
+      SELECT COALESCE(rr.seq, m.s_seq) AS seq,
+             COALESCE(rr.session, m.s_session) AS session,
+             COALESCE(rr.kind, m.s_kind) AS kind,
+             m.text,
+             m.score
+      FROM matched m
+      LEFT JOIN ranked_refs rr ON rr.span_id = m.span_id AND rr.rn = 1
+      ORDER BY m.score, COALESCE(rr.ref_id, m.span_id) DESC
+    `).all(match, scope, limit, sid, sid)
   }
-  /** The verbatim span a node was extracted from — the index half of a hippocampal index. */
+
+  /** The verbatim span a node was extracted from — resolved through span_ref -> span. */
   spanAt(scope, session, seq) {
     if (!session || !Number.isInteger(seq) || seq < 0) return null
-    return this.db.prepare('SELECT seq, session, text FROM span WHERE scope=? AND session=? AND seq=?').get(scope, String(session), seq) ?? null
+    let row = null
+    try {
+      row = this.db.prepare(`SELECT r.seq, r.session, s.text
+        FROM span_ref r JOIN span s ON s.id = r.span_id
+        WHERE r.scope=? AND r.session=? AND r.seq=?`).get(scope, String(session), seq) ?? null
+    } catch {
+      // Read-only v9 database without span_ref table yet.
+      row = this.db.prepare('SELECT seq, session, text FROM span WHERE scope=? AND session=? AND seq=?').get(scope, String(session), seq) ?? null
+    }
+    return row ? { seq: row.seq, session: row.session, text: row.text } : null
   }
 
   /** The other direction: live nodes extracted from one span. */
@@ -1049,12 +1504,26 @@ export class Store {
       .all(scope, String(session), seq).map(row => this.parseNode(row))
   }
 
-  /** Substring fallback for queries the tokenizer cannot express (paths, mixed scripts). */
-  findSpans(scope, needle, limit, { sourceFirst = false } = {}) {
+  /** Substring fallback for queries the tokenizer cannot express (paths, mixed scripts), newest-first. */
+  findSpans(scope, needle, limit, { sourceFirst = false, sessionId = null } = {}) {
     const sourceOrder = sourceFirst ? "CASE kind WHEN 'tool/result' THEN 0 WHEN 'user/message' THEN 1 ELSE 2 END, " : ''
+    const sid = sessionId === null || sessionId === undefined ? null : String(sessionId)
     const literal = String(needle).replace(/[!%_]/g, '!$&')
-    return this.db.prepare(`SELECT seq, session, kind, text FROM span WHERE scope=? AND text LIKE ? ESCAPE '!'
-      ORDER BY ${sourceOrder}seq LIMIT ?`).all(scope, `%${literal}%`, limit)
+    return this.db.prepare(`
+      WITH ranked AS (
+        SELECT r.seq, r.session, r.kind, s.text, r.id AS ref_id,
+          CASE WHEN ? IS NOT NULL AND r.session = ? THEN 0 ELSE 1 END AS sess_pri,
+          ROW_NUMBER() OVER (
+            PARTITION BY s.id
+            ORDER BY CASE WHEN ? IS NOT NULL AND r.session = ? THEN 0 ELSE 1 END, r.id DESC
+          ) AS rn
+        FROM span_ref r JOIN span s ON s.id = r.span_id
+        WHERE r.scope = ? AND s.text LIKE ? ESCAPE '!'
+      )
+      SELECT seq, session, kind, text FROM ranked
+      WHERE rn = 1
+      ORDER BY ${sourceOrder}sess_pri ASC, ref_id DESC LIMIT ?
+    `).all(sid, sid, sid, sid, scope, `%${literal}%`, limit)
   }
 
   // -- watch ---------------------------------------------------------------

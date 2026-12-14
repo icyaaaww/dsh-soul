@@ -3,8 +3,6 @@
       name: dsh-soul
       inject: [tools, systemPrompt, commands]
       config:
-        enabled: false
-        memory:
-          enabled: true
+        mode: auto
         provider: ''
         model: ''

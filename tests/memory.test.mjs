@@ -126,7 +126,7 @@ test('recall returns one hop of neighbours and records the activation', () => {
 test('the plugin compiles a finished turn and injects the card instead of the raw history', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'soul-mem-'))
   const { ctx, contexts, handlers } = fakeContext()
-  const handle = apply(ctx, { profile: 'test', database: ':memory:', enabled: true, provider: 'p', model: 'm' })
+  const handle = apply(ctx, { mode: 'legacy', profile: 'test', database: ':memory:', enabled: true, provider: 'p', model: 'm' })
   const session = { id: 's1', header: { cwd: dir } }
   const agent = { session }
   try {

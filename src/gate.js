@@ -1,5 +1,5 @@
 import { bytes, fail } from './util.js'
-import { COMPONENTS, anchorsOf, checkAnchors, componentOf, lint, taxOf, sizeReport, safePath } from './tree.js'
+import { COMPONENTS, BULLET_TARGETS, anchorsOf, checkAnchors, componentOf, diffBullets, lint, taxOf, sizeReport, safePath } from './tree.js'
 import { assertTarget } from './diagnose.js'
 import { compareTrials } from './validation.js'
 
@@ -52,7 +52,17 @@ export function checkStructure({ target, base, next, allowUnchanged = false }) {
     if (total > spec.cap) violations.push(`${key} 组件总量 ${total} 超上限 ${spec.cap}`)
   }
 
-  return { ok: violations.length === 0, violations, changed, tax, report: sizeReport(next) }
+  const bulletDelta = {}
+  for (const path of changed) {
+    const component = componentOf(path)
+    if (!BULLET_TARGETS.includes(component)) continue
+    try {
+      const delta = diffBullets(base[path] ?? '', next[path] ?? '')
+      if (delta.added.length || delta.patched.length || delta.deprecated.length) bulletDelta[path] = delta
+    } catch { /* anchor_unclosed already captured in violations */ }
+  }
+
+  return { ok: violations.length === 0, violations, changed, tax, report: sizeReport(next), bulletDelta }
 }
 
 const contains = (target, path) => {

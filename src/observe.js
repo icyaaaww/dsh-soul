@@ -88,7 +88,9 @@ export class Recorder {
 }
 
 // "报错了/出错了" reports a failure, it does not say the agent was wrong.
-const CORRECTION = /不对|(?<![报出])错了|不是这个|重新|再试试|没改对|又错|还是不行|别这样|说过|之前提过|wrong|not what|again|still broken|redo|that's not/i
+// Bare retry requests ("重新", "再试试", "again", "redo") are normal iteration unless paired
+// with an explicit fault/negation cue against the agent's approach.
+const CORRECTION = /不对|(?<![报出])错了|不是这个|不是这样|不要这样|违背|搞错|别这么|没改对|又错|还是不行|别这样|说过|之前提过|wrong(?:\s+approach)?|not what(?:\s+i\s+asked)?|still broken|that['’]?s not|instead of|don['’]?t\s+do/i
 
 export function isCorrection(text) {
   return CORRECTION.test(String(text ?? ''))

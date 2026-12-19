@@ -94,6 +94,38 @@ test('explicit original lookup ranks source spans first and seeds graph recall',
 })
 
 
+test('soul_recall excludes current-turn spans but retains a matching earlier duplicate', async () => {
+  const { ctx, tools, handlers } = fakeContext()
+  const h = apply(ctx, { mode: 'legacy', database: ':memory:' })
+  const agent = { session: { ...session(), seq: 4, eventAt: () => undefined } }
+  const scope = projectScope(agent.session)
+  const historical = 'archived echo marker repeated phrase'
+  const events = new Map([
+    [0, { type: 'user/message', data: { message: { content: [{ type: 'text', text: historical }] } } }],
+    [1, { type: 'turn/end', data: {} }],
+    [2, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'old assistant output' }] } } }],
+    [3, { type: 'turn/end', data: {} }],
+    [4, { type: 'user/message', data: { message: { content: [{ type: 'text', text: historical }] } } }],
+    [5, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'turn-exclusive-zymurgy-74291' }] } } }],
+  ])
+  agent.session.eventAt = seq => events.get(seq)
+  h.store.putSpans(scope, 's1', [{ seq: 0, kind: 'user/message', text: historical, hash: 'old-echo' }])
+  h.store.setSpanWatermark(scope, 's1', 3)
+  const message = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'archived echo marker repeated phrase' }] }
+  try {
+    await handlers.get('agent/pre-step')({ agent, messages: [message] }, async () => ({ messages: [message] }))
+    agent.session.seq = 6
+    const recall = async query => JSON.parse((await tools.find(t => t.name === 'soul_recall').execute({ query }, { agent })).text)
+    const sourceFirst = await recall('archived echo marker repeated phrase 请查原文')
+    assert.ok(sourceFirst.spans.some(span => span.seq === 0 && span.text === historical))
+    assert.ok(sourceFirst.spans.every(span => span.seq <= 3))
+    const fallback = await recall('archived echo marker repeated phrase')
+    assert.ok(fallback.spans.some(span => span.seq === 0 && span.text === historical))
+    const currentOnly = await recall('turn-exclusive-zymurgy-74291 请查原文')
+    assert.deepEqual(currentOnly.spans, [])
+  } finally { await h.stop() }
+})
+
 test('retrieval hints require low-coverage history/detail asks, cool down per session, and expire with turns', async () => {
   const { ctx, contexts, handlers } = fakeContext()
   const dirA = mkdtempSync(join(tmpdir(), 'soul-hint-a-'))

@@ -1453,13 +1453,19 @@ export class Store {
    * Full-text search over deduplicated spans, joining `span_ref` to prefer the current session
    * (or newest `span_ref.id`) per matched `span_id`. bm25 is lower-is-better.
    */
-  searchSpans(scope, match, limit, sessionId = null) {
+  searchSpans(scope, match, limit, sessionId = null, maxSeq = null) {
     const sid = sessionId === null || sessionId === undefined ? null : String(sessionId)
+    const cutoff = Number.isInteger(maxSeq) ? maxSeq : null
     return this.db.prepare(`
       WITH matched AS (
         SELECT s.id AS span_id, s.seq AS s_seq, s.session AS s_session, s.kind AS s_kind, s.text, bm25(span_fts) AS score
         FROM span_fts JOIN span s ON s.id = span_fts.rowid
         WHERE span_fts MATCH ? AND span_fts.scope = ?
+          AND EXISTS (
+            SELECT 1 FROM span_ref r
+            WHERE r.span_id = s.id AND r.scope = ?
+              AND (? IS NULL OR r.session != ? OR r.seq <= ?)
+          )
         ORDER BY score LIMIT ?
       ),
       ranked_refs AS (
@@ -1470,16 +1476,13 @@ export class Store {
           ) AS rn
         FROM span_ref r
         WHERE r.span_id IN (SELECT span_id FROM matched)
+          AND r.scope = ? AND (? IS NULL OR r.session != ? OR r.seq <= ?)
       )
-      SELECT COALESCE(rr.seq, m.s_seq) AS seq,
-             COALESCE(rr.session, m.s_session) AS session,
-             COALESCE(rr.kind, m.s_kind) AS kind,
-             m.text,
-             m.score
+      SELECT rr.seq, rr.session, rr.kind, m.text, m.score
       FROM matched m
-      LEFT JOIN ranked_refs rr ON rr.span_id = m.span_id AND rr.rn = 1
-      ORDER BY m.score, COALESCE(rr.ref_id, m.span_id) DESC
-    `).all(match, scope, limit, sid, sid)
+      JOIN ranked_refs rr ON rr.span_id = m.span_id AND rr.rn = 1
+      ORDER BY m.score, rr.ref_id DESC
+    `).all(match, scope, scope, sid === null ? null : cutoff, sid, cutoff, limit, sid, sid, scope, sid === null ? null : cutoff, sid, cutoff)
   }
 
   /** The verbatim span a node was extracted from — resolved through span_ref -> span. */
@@ -1505,9 +1508,10 @@ export class Store {
   }
 
   /** Substring fallback for queries the tokenizer cannot express (paths, mixed scripts), newest-first. */
-  findSpans(scope, needle, limit, { sourceFirst = false, sessionId = null } = {}) {
+  findSpans(scope, needle, limit, { sourceFirst = false, sessionId = null, maxSeq = null } = {}) {
     const sourceOrder = sourceFirst ? "CASE kind WHEN 'tool/result' THEN 0 WHEN 'user/message' THEN 1 ELSE 2 END, " : ''
     const sid = sessionId === null || sessionId === undefined ? null : String(sessionId)
+    const cutoff = Number.isInteger(maxSeq) ? maxSeq : null
     const literal = String(needle).replace(/[!%_]/g, '!$&')
     return this.db.prepare(`
       WITH ranked AS (
@@ -1519,11 +1523,12 @@ export class Store {
           ) AS rn
         FROM span_ref r JOIN span s ON s.id = r.span_id
         WHERE r.scope = ? AND s.text LIKE ? ESCAPE '!'
+          AND (? IS NULL OR r.session != ? OR r.seq <= ?)
       )
       SELECT seq, session, kind, text FROM ranked
       WHERE rn = 1
       ORDER BY ${sourceOrder}sess_pri ASC, ref_id DESC LIMIT ?
-    `).all(sid, sid, sid, sid, scope, `%${literal}%`, limit)
+    `).all(sid, sid, sid, sid, scope, `%${literal}%`, sid === null ? null : cutoff, sid, cutoff, limit)
   }
 
   // -- watch ---------------------------------------------------------------

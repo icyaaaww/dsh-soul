@@ -82,6 +82,20 @@ test('source-first search ranks original event spans ahead of assistant summarie
   } finally { store.close() }
 })
 
+
+test('substring search excludes current-turn references before deduplication', () => {
+  const store = new Store(':memory:')
+  try {
+    store.putSpans('p', 's1', [
+      { seq: 1, kind: 'user/message', text: 'older_raw_doc_marker', hash: 'old-span' },
+      { seq: 4, kind: 'user/message', text: 'current_raw_doc_marker', hash: 'current-span' },
+    ])
+    const old = store.findSpans('p', 'raw_doc', 3, { sessionId: 's1', maxSeq: 3 })
+    assert.deepEqual(old.map(row => row.seq), [1])
+    const current = store.findSpans('p', 'current_raw_doc', 3, { sessionId: 's1', maxSeq: 3 })
+    assert.deepEqual(current, [])
+  } finally { store.close() }
+})
 test('substring fallback preserves source priority and treats underscores literally', () => {
   const store = new Store(':memory:')
   try {

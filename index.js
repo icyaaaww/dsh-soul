@@ -407,6 +407,7 @@ export function apply(ctx, input = {}) {
     return last.object
   }
 
+  const recallSpanFloors = new Map() // session -> highest event seq before the active turn
   const lookups = new Map()
   const MAX_LOOKUPS_PER_TURN = isLegacy ? 3 : 6
 
@@ -734,6 +735,17 @@ export function apply(ctx, input = {}) {
         sessionBySid.set(sid, payload.agent.session)
         const { scope, git } = describe(payload.agent)
         lastScopeBySession.set(sid, scope)
+        if (recallSpanFloors.get(sid) === undefined) {
+          const session = payload.agent.session
+          let floor = store.spanWatermark(scope, sid)
+          const sessionSeq = Number(session.seq)
+          if (Number.isInteger(sessionSeq) && typeof session.eventAt === 'function') {
+            for (let seq = sessionSeq - 1; seq >= 0; seq--) {
+              if (session.eventAt(seq)?.type === 'turn/end') { floor = seq; break }
+            }
+          }
+          recallSpanFloors.set(sid, floor)
+        }
 
         // Fast session-start mirror sync (<5ms statSync fast path), strictly once per session.
         if (config.memory.enabled && config.memory.mirror && !mirrorSyncedSessions.has(sid)) {
@@ -835,6 +847,8 @@ export function apply(ctx, input = {}) {
       if (config.memory.enabled) bufferEvent(sid, event)
       if (event.type === 'turn/end') {
         needsLookup.delete(sid)
+        const completedTurnSeq = Number(event.seq)
+        recallSpanFloors.set(sid, Number.isInteger(completedTurnSeq) && completedTurnSeq >= 0 ? completedTurnSeq : undefined)
         collaboration?.end(sid)
         if (store.adaptiveRecall) {
           if (pendingObject.has(sid)) completedObject.set(sid, pendingObject.get(sid))
@@ -996,7 +1010,7 @@ export function apply(ctx, input = {}) {
       }
       recorder.turns.delete(sid); lastTurn.delete(sid); recent.delete(sid)
       memory.clear(sid); cwdBySession.delete(sid); sessionBySid.delete(sid); lastScopeBySession.delete(sid)
-      cues.delete(sid); pendingCues.delete(sid); pendingLookups.delete(sid); needsLookup.delete(sid); hintedAt.delete(sid); lookups.delete(sid)
+      cues.delete(sid); pendingCues.delete(sid); pendingLookups.delete(sid); needsLookup.delete(sid); hintedAt.delete(sid); lookups.delete(sid); recallSpanFloors.delete(sid)
       completedObject.delete(sid); pendingObject.delete(sid)
       frozenL0.delete(sid); mirrorSyncedSessions.delete(sid)
       turnRecalled.delete(sid); turnContradicted.delete(sid); lastTestFailed.delete(sid)
@@ -1160,6 +1174,7 @@ export function apply(ctx, input = {}) {
                     limit: Math.max(1, Math.min(5, Number(args.k) || 3)),
                     sessionId: sid,
                     sourceFirst: true,
+                    maxSeq: recallSpanFloors.get(sid),
                   }).spans
                 }
                 const graph = recall(store, scope, args.query, {
@@ -1211,6 +1226,7 @@ export function apply(ctx, input = {}) {
                   const found = searchIndex(store, scope, args.query, {
                     limit: Math.max(1, Math.min(5, Number(args.k) || 3)),
                     sessionId: sid,
+                    maxSeq: recallSpanFloors.get(sid),
                   })
                   spans = found.spans
                   if (spans.length && (recordTelemetry || !evidence)) queueLookup(args.query, spans)

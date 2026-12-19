@@ -121,15 +121,15 @@ export function ingest(store, scope, session, { max = MAX_INGEST_PER_CALL, budge
  * FTS5 first (bm25 ranking), substring second for queries the tokenizer cannot express —
  * a Windows path is one "word" to FTS and a literal to LIKE.
  */
-export function searchIndex(store, scope, query, { limit = 3, maxBytes = 4000, maxSpanBytes = 1200, sessionId = null, sourceFirst = false } = {}) {
+export function searchIndex(store, scope, query, { limit = 3, maxBytes = 4000, maxSpanBytes = 1200, sessionId = null, sourceFirst = false, maxSeq = null } = {}) {
   const coverage = store.spanCoverage(scope)
   const terms = selectQueryTerms(store, scope, query, MAX_QUERY_TERMS)
   if (!terms.length || !coverage.spans) return { spans: [], bytes: 0, coverage }
 
   const match = terms.map(phrase).join(' OR ')
   let rows = []
-  try { rows = store.searchSpans(scope, match, limit * 4, sessionId) } catch { rows = [] }
-  if (!rows.length) rows = store.findSpans(scope, String(query ?? '').trim(), limit * 2, { sourceFirst, sessionId })
+  try { rows = store.searchSpans(scope, match, limit * 4, sessionId, maxSeq) } catch { rows = [] }
+  if (!rows.length) rows = store.findSpans(scope, String(query ?? '').trim(), limit * 2, { sourceFirst, sessionId, maxSeq })
   else if (sourceFirst) {
     const priority = kind => kind === 'tool/result' ? 0 : kind === 'user/message' ? 1 : 2
     rows.sort((a, b) => priority(a.kind) - priority(b.kind))

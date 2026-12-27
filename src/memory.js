@@ -12,6 +12,7 @@ import { parseSymbolAnchor, symbolHashFor, verifySymbolStaleness } from './symbo
 import { localHashEmbed } from './embedder.js'
 import { GngTopology } from './gng.js'
 import { packSubmodularL0 } from './submodular.js'
+import { CORRECTION } from './observe.js'
 
 /**
  * Session-side memory: buffer raw surface events, then compile them into nodes at turn end.
@@ -731,6 +732,37 @@ export async function verifyTouchedFiles(store, scope, paths, root, { now = type
 }
 
 /**
+ * Bound a correction while keeping both ends, so a trailing fix is not dropped.
+ */
+function boundedCorrection(text) {
+  if (Buffer.byteLength(text) <= 160) return text
+  const buf = Buffer.from(text)
+  const tail = buf.subarray(Math.max(0, buf.length - 60)).toString().replace(/^\uFFFD/u, '')
+  return `${bounded(text, 96)}…${tail}`
+}
+
+/**
+ * Keep the sentence carrying the correction cue instead of an earlier neutral preface,
+ * then bound it without dropping the end of the correction.
+ */
+function correctionStatement(text) {
+  if (Buffer.byteLength(text) <= 160) return text
+  const cue = CORRECTION.exec(text)
+  if (!cue) return boundedCorrection(text)
+  const boundaries = ['\n', '。', '！', '？', '.', '!', '?']
+  const before = text.slice(0, cue.index)
+  let start = 0
+  for (const boundary of boundaries) start = Math.max(start, before.lastIndexOf(boundary) + 1)
+  const afterCue = cue.index + cue[0].length
+  let end = text.length
+  for (const boundary of boundaries) {
+    const at = text.indexOf(boundary, afterCue)
+    if (at !== -1) end = Math.min(end, at + 1)
+  }
+  return boundedCorrection(text.slice(start, end).trim())
+}
+
+/**
  * A correction is the strongest memory signal a session produces.
  */
 export function recordCorrection(
@@ -739,13 +771,14 @@ export function recordCorrection(
   { text, intent = '', seq = -1, session = null, turn = currentTurn(store, scope), branch = '*', gitSha = null } = {},
   { now = Date.now() } = {},
 ) {
-  const statement = bounded(String(text ?? '').trim(), 160)
+  const raw = String(text ?? '').trim()
+  const statement = correctionStatement(raw)
   if (statement.length < 6) return null
   const before = bounded(String(intent ?? '').trim(), 48)
   const claim = before ? `纠正（针对「${before}」）：${statement}` : `纠正：${statement}`
   const nodeBranch = typeof branch === 'string' && branch.trim() ? branch.trim() : '*'
   const node = {
-    id: hash([scope, 'correction', statement].join('\u0000')).slice(0, 16),
+    id: hash([scope, 'correction', raw].join('\u0000')).slice(0, 16),
     kind: 'constraint', claim: bounded(claim, 240), seq, pin: 1, source: 'correction',
     session, turn, salience: 1, anchor: Number.isInteger(seq) && seq >= 0 ? `seq:${seq}` : null,
     branch: nodeBranch, git_sha: gitSha ?? null,
